@@ -6,6 +6,28 @@ All notable changes to `lets` are documented here. Format:
 
 ## [Unreleased]
 
+## [0.0.12] - 2026-11-30
+
+### Changed
+
+- The Bash hook rewrites reads that name their file through a literal variable (`P=x; cat "$P"`),
+  under a `.claude/` directory below a work tree, or in another git checkout. Replaying 40k real
+  commands, 1,789 that ran as typed now go through `lets`, with no new denies. `$HOME/.claude` is
+  never rewritten.
+- The outside-tree refusal names `--allow-outside`.
+
+### Fixed
+
+- On Claude Code 2.1.332 and later the mod drops the one-line avoid-cat bullet that sat under the
+  lets table and contradicted it.
+- `lets edit --from -` refuses a block closed with `>>>>>>> new` instead of silently dropping it
+  when another block followed. The error names the labelled line.
+
+### Upgrading
+
+- Run `lets update`, then `lets hooks install claude-code` and `lets hooks install codex`. Codex
+  asks you to approve the changed hooks once.
+
 ## [0.0.11] - 2026-10-25
 
 ### Fixed
