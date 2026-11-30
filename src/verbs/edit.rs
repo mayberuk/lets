@@ -2143,6 +2143,7 @@ fn parse_fenced(text: &str) -> Result<Vec<EditSpec>, Error> {
     let mut new: Option<Vec<&str>> = None;
     let mut section = Section::Outside;
     let mut block_line: Option<usize> = None;
+    let mut labelled_closer: Option<(usize, &str)> = None;
     let lines: Vec<&str> = text.lines().collect();
     for (index, &line) in lines.iter().enumerate() {
         let number = index + 1;
@@ -2150,10 +2151,7 @@ fn parse_fenced(text: &str) -> Result<Vec<EditSpec>, Error> {
             if let Some((header_line, ..)) = &header
                 && (section != Section::Outside || blocks_under_header == 0)
             {
-                errors.push(usage(format!(
-                    "line {header_line}: unterminated `@@` block \u{b7} a new one opens at line \
-                     {number}"
-                )));
+                errors.push(unterminated(*header_line, Some(number), labelled_closer));
             }
             let (file, anchor) = fence_header(rest);
             header = Some((number, file, anchor));
@@ -2162,7 +2160,12 @@ fn parse_fenced(text: &str) -> Result<Vec<EditSpec>, Error> {
             new = None;
             section = Section::Outside;
             block_line = None;
+            labelled_closer = None;
         } else if line.trim_end() == "<<<<<<< old" {
+            if section != Section::Outside {
+                errors.push(unclosed_block(block_line, number, labelled_closer));
+            }
+            labelled_closer = None;
             if let Some((header_line, _, Some(_))) = &header {
                 errors.push(usage(format!(
                     "line {number}: `<<<<<<< old` is not allowed in the insert block opened at \
@@ -2206,7 +2209,11 @@ fn parse_fenced(text: &str) -> Result<Vec<EditSpec>, Error> {
                 ))),
             }
             section = Section::Outside;
+            labelled_closer = None;
         } else {
+            if section != Section::Outside && line.starts_with(">>>>>>> ") {
+                labelled_closer.get_or_insert((number, line.trim_end()));
+            }
             match section {
                 Section::Old => old.get_or_insert_default().push(line),
                 Section::New => new.get_or_insert_default().push(line),
@@ -2222,14 +2229,43 @@ fn parse_fenced(text: &str) -> Result<Vec<EditSpec>, Error> {
     if let Some((header_line, ..)) = &header
         && (section != Section::Outside || blocks_under_header == 0)
     {
-        errors.push(usage(format!(
-            "line {header_line}: unterminated `@@` block"
-        )));
+        errors.push(unterminated(*header_line, None, labelled_closer));
     }
     if let Some(failure) = Error::all(errors) {
         return Err(failure);
     }
     Ok(specs)
+}
+
+fn unterminated(
+    header_line: usize,
+    reopen: Option<usize>,
+    labelled: Option<(usize, &str)>,
+) -> Error {
+    let reopen = reopen.map_or_else(String::new, |at| {
+        format!(" \u{b7} a new one opens at line {at}")
+    });
+    usage(format!(
+        "line {header_line}: unterminated `@@` block{reopen}{}",
+        labelled_hint(labelled)
+    ))
+}
+
+fn unclosed_block(open: Option<usize>, reopen: usize, labelled: Option<(usize, &str)>) -> Error {
+    usage(format!(
+        "line {}: block not closed before the `<<<<<<< old` at line {reopen} \u{b7} end each \
+         block with a bare `>>>>>>>`{}",
+        open.unwrap_or(reopen),
+        labelled_hint(labelled)
+    ))
+}
+
+/// Agents mirror `======= new` and close with `>>>>>>> new`. That line stays block content, since
+/// a file can hold it, so the error names it instead of accepting it.
+fn labelled_hint(labelled_closer: Option<(usize, &str)>) -> String {
+    labelled_closer.map_or_else(String::new, |(number, line)| {
+        format!(" \u{b7} line {number} reads `{line}`, and a closer takes no label")
+    })
 }
 
 /// Agents write git's bare `=======` for `======= new`. It is the separator only when the rest of
@@ -3525,6 +3561,67 @@ mod tests {
             error.to_string().contains("unterminated `@@` block"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_block_left_open_by_a_labelled_closer_is_refused_not_dropped() {
+        let error = parse_batch(
+            "@@ a.ts\n\
+             <<<<<<< old\n\
+             cap = 10\n\
+             ======= new\n\
+             cap = 20\n\
+             >>>>>>> new\n\
+             <<<<<<< old\n\
+             floor = 1\n\
+             ======= new\n\
+             floor = 2\n\
+             >>>>>>>\n",
+        )
+        .unwrap_err();
+
+        assert_eq!(error.slug(), "usage");
+        let message = error.to_string();
+        assert!(message.contains("line 2: block not closed"), "{message}");
+        assert!(message.contains("line 7"), "{message}");
+        assert!(message.contains("line 6 reads `>>>>>>> new`"), "{message}");
+    }
+
+    #[test]
+    fn an_old_marker_inside_an_open_block_is_refused() {
+        let error = parse_batch(
+            "@@ a.ts\n\
+             <<<<<<< old\n\
+             one\n\
+             <<<<<<< old\n\
+             two\n\
+             ======= new\n\
+             2\n\
+             >>>>>>>\n",
+        )
+        .unwrap_err();
+
+        assert_eq!(error.slug(), "usage");
+        let message = error.to_string();
+        assert!(message.contains("line 2: block not closed"), "{message}");
+        assert!(!message.contains("reads `>>>>>>>"), "{message}");
+    }
+
+    #[test]
+    fn an_unterminated_block_names_its_labelled_closer() {
+        let error = parse_batch(
+            "@@ a.ts\n\
+             <<<<<<< old\n\
+             cap = 10\n\
+             ======= new\n\
+             cap = 20\n\
+             >>>>>>> new\n",
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("unterminated `@@` block"), "{message}");
+        assert!(message.contains("line 6 reads `>>>>>>> new`"), "{message}");
     }
 
     #[test]
