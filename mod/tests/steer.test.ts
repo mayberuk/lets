@@ -43,6 +43,33 @@ describe('rewriteBashDescription', () => {
     expect(rewritten.split(LETS_TABLE)).toHaveLength(2);
   });
 
+  const BULLET_HEAD =
+    "- `cd` carries to the next call only in the main session. Prefer absolute paths — `cd` in a compound command can trigger a permission prompt.\n";
+  const BULLET_TAIL = '- Command output is displayed to you, not reliably to the user.\n';
+  const AVOID_BULLET = (tools: string) =>
+    `- IMPORTANT: Avoid using this tool to run ${tools} commands, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool as this will provide a much better experience for the user.\n`;
+
+  test('drops the one-line avoid-cat bullet of the 2.1.332 description and puts the table after the first paragraph', () => {
+    const description = LEAN_FIRST + BULLET_HEAD + AVOID_BULLET('`cat`, `head`, `tail`, `sed`, `awk`, or `echo`') + BULLET_TAIL;
+
+    expect(rewriteBashDescription(description)).toBe(LEAN_FIRST + LETS_TABLE + '\n\n' + BULLET_HEAD + BULLET_TAIL);
+  });
+
+  test('drops the variant of the bullet that also names find and grep', () => {
+    const description = LEAN_FIRST + BULLET_HEAD + AVOID_BULLET('`find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo`') + BULLET_TAIL;
+    const rewritten = rewriteBashDescription(description);
+
+    expect(rewritten).toBe(LEAN_FIRST + LETS_TABLE + '\n\n' + BULLET_HEAD + BULLET_TAIL);
+    expect(rewritten).not.toContain('IMPORTANT: Avoid');
+  });
+
+  test('keeps an IMPORTANT bullet that is not the avoid-cat one', () => {
+    const other = '- IMPORTANT: Never skip hooks (--no-verify) unless the user asks.\n';
+    const description = LEAN_FIRST + BULLET_HEAD + other + BULLET_TAIL;
+
+    expect(rewriteBashDescription(description)).toBe(LEAN_FIRST + LETS_TABLE + '\n\n' + BULLET_HEAD + other + BULLET_TAIL);
+  });
+
   test('appends the table to a one-paragraph description', () => {
     expect(rewriteBashDescription('Runs a command.')).toBe('Runs a command.\n\n' + LETS_TABLE);
   });

@@ -45,7 +45,7 @@ pub enum Error {
         expected: String,
         actual: String,
     },
-    #[error("{} is outside the working tree", path.display())]
+    #[error("{} is outside the working tree · pass --allow-outside to change it anyway", path.display())]
     OutsideTree { path: PathBuf },
     #[error("{} is unsupported: {reason}", path.display())]
     Unsupported {

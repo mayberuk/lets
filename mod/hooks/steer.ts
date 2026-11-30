@@ -3,12 +3,14 @@ export const LETS_TABLE = "# File work: use `lets` through Bash\n\n| Instead of 
 
 const BASH_STEER_START = 'IMPORTANT: Avoid using this tool to run `cat`';
 const BASH_STEER_END = 'give permission.';
+const BASH_STEER_BULLET = /^- IMPORTANT: Avoid using this tool to run `[^\n]*dedicated tool[^\n]*(?:\n|$)/m;
 const PREFER_DEDICATED_TOOLS = /^ - Prefer dedicated tools over Bash.*(?:\n|$)/m;
 const LEAN_PREFER_DEDICATED_TOOLS = /^( - )Prefer the dedicated file\/search tools over shell commands when one fits\.(?: (.*))?(?:\n|$)/m;
 
 /**
  * Puts the lets table in place of Claude Code's "use Read, not cat" paragraph, or, in a description
- * without it (the lean prompt has none), after the first paragraph, so the table always lands.
+ * without it, after the first paragraph, so the table always lands. The one-line form of that
+ * warning (2.1.332 on) is dropped too: left under the table it tells the model the opposite.
  */
 export function rewriteBashDescription(description: string): string {
   if (description.includes(LETS_TABLE)) return description;
@@ -19,6 +21,7 @@ export function rewriteBashDescription(description: string): string {
     if (description[end] === '\n') end += 1;
     return description.slice(0, start) + LETS_TABLE + '\n\n' + description.slice(end);
   }
+  description = description.replace(BASH_STEER_BULLET, '');
   const firstBreak = description.indexOf('\n\n');
   if (firstBreak === -1) return description + '\n\n' + LETS_TABLE;
   const at = firstBreak + 2;
