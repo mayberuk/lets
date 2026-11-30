@@ -1,26 +1,26 @@
 {
   "edit_8mib_peak_bytes": {
-    "count": 113,
-    "bytes": 33650666,
+    "count": 119,
+    "bytes": 33650800,
     "peak_bytes": 28020000
   },
   "edit_from_stdin_10_files_proxy": {
-    "count": 1101,
-    "bytes": 290296,
-    "peak_bytes": 48950
+    "count": 1161,
+    "bytes": 293092,
+    "peak_bytes": 49190
   },
   "edit_structural_check_200_line_file": {
-    "count": 111,
-    "bytes": 17850,
-    "peak_bytes": 11550
+    "count": 117,
+    "bytes": 18130,
+    "peak_bytes": 11570
   },
   "hook_classify_200_char_command": {
-    "count": 276,
-    "bytes": 10689,
-    "peak_bytes": 4426
+    "count": 282,
+    "bytes": 12176,
+    "peak_bytes": 4717
   },
   "transform_set_multi_mib_json": {
-    "count": 136,
+    "count": 138,
     "bytes": 12310692,
     "peak_bytes": 12310000
   }
