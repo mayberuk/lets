@@ -1,2 +1,2 @@
-../usage.ts is outside the working tree
+../usage.ts is outside the working tree · pass --allow-outside to change it anyway
 ERROR_CODE=outside_tree

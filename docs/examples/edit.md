@@ -915,7 +915,7 @@ $ lets edit usage.ts --old 'const cap = 10' --new 'const cap = 20'
 ```console
 $ lets edit ../escape.ts --old 'a' --new 'b'
 ? 6
-../escape.ts is outside the working tree
+../escape.ts is outside the working tree · pass --allow-outside to change it anyway
 ERROR_CODE=outside_tree
 
 ```

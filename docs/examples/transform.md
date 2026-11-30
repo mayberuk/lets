@@ -202,7 +202,7 @@ $ lets transform config/order.yaml --set a=1 --delete b --set b=2
 ```console
 $ lets transform /etc/hostname --set a=1
 ? 6
-/etc/hostname is outside the working tree
+/etc/hostname is outside the working tree · pass --allow-outside to change it anyway
 ERROR_CODE=outside_tree
 
 ```

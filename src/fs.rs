@@ -493,7 +493,10 @@ mod tests {
             other => panic!("expected Error::OutsideTree, got {other:?}"),
         }
         let rendered = err.to_string();
-        assert_eq!(rendered, "../outside.txt is outside the working tree");
+        assert_eq!(
+            rendered,
+            "../outside.txt is outside the working tree · pass --allow-outside to change it anyway"
+        );
         assert!(
             !rendered.contains(parent.to_str().expect("temp dirs are UTF-8")),
             "an absolute temp path in the message would differ per machine: {rendered:?}"
