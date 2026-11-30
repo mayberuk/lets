@@ -1,5 +1,7 @@
 CWD checkouts/wt/apps
 COMMAND
-cd .. && cat ../main/m.ts
+cat > ../../main/new.ts <<'EOF'
+x
+EOF
 ===END===
 VERDICT allow

@@ -1,0 +1,4 @@
+COMMAND
+cat ~/.claude/settings.json
+===END===
+VERDICT allow

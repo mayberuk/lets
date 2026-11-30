@@ -1,0 +1,8 @@
+COMMAND
+W=src; sed -n '3,5p' ${W}/n.txt
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: W=src; lets show ${W}/n.txt:3-5 --no-header --no-numbers
+===END===
+COMPARE chain

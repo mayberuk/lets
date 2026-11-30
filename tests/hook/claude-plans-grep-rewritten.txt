@@ -1,0 +1,8 @@
+COMMAND
+grep -n Ship .claude/plans/p.md
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find 'Ship' .claude/plans/p.md
+===END===
+COMPARE search

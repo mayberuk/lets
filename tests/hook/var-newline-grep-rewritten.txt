@@ -1,0 +1,10 @@
+COMMAND
+W=pkg/x
+grep -n Transition $W/metrics.go
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: W=pkg/x
+lets find 'Transition' $W/metrics.go
+===END===
+COMPARE search

@@ -1,0 +1,12 @@
+COMMAND
+cat > .claude/plans/q.md <<'EOF'
+# Q
+EOF
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets write --force .claude/plans/q.md <<'EOF'
+# Q
+EOF
+===END===
+COMPARE write

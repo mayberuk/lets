@@ -1,0 +1,8 @@
+COMMAND
+cat .claude/plans/p.md
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show .claude/plans/p.md --all --no-header --no-numbers
+===END===
+COMPARE read

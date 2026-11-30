@@ -1,5 +1,0 @@
-CWD checkouts/main
-COMMAND
-cd ../wt && cat ../main/m.ts
-===END===
-VERDICT allow

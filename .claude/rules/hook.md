@@ -15,7 +15,7 @@ or a blocked heredoc-to-stdin, is a dealbreaker.
 - Block only what has a `lets` replacement, and put the runnable replacement command in the
   block message.
 - Return allow (exit 0, no block JSON) on parse failure, panic, missing binary, timeout, unknown
-  builtin, `eval`/`bash -c`/`sh <<EOF` bodies, paths outside the working tree, and anything not
+  builtin, `eval`/`bash -c`/`sh <<EOF` bodies, paths in no work tree, and anything not
   classified with confidence.
 - Pass: `cat a | jq`, `$(cat f)`, `<(cat f)`, `xargs cat | sort`, `head -c`, `tail -f`, any
   `cmd - <<'EOF'` heredoc-to-stdin, any `lets …` call not piped into
@@ -36,6 +36,26 @@ or a blocked heredoc-to-stdin, is a dealbreaker.
   expands it (last component only, nullglob and dotglob off) and is rewritten only when every match
   is a regular in-tree file that is not a dotfile, key or credential, no dot-named entry matches,
   and the glob stays unquoted in the replacement.
+- A read path is in-tree when, after `cd` and symlinks resolve, it lies under the event's cwd (or
+  the checkout a leading `cd` moved to) or inside any git work tree: the nearest directory holding
+  a `.git` entry, found by an upward probe with no git subprocess. A write (`lets write`) or edit
+  (`lets edit`) path stays bounded by the cwd's tree, which `lets` itself enforces. A directory
+  named exactly `.claude` strictly below a work-tree root is not a dot directory for a regular file
+  under it, read or written; `.claude` itself, a directory under it searched, a dotfile or secret
+  inside it, and anything under `$HOME/.claude` still are.
+- A read operand `$NAME`, `${NAME}`, `"$NAME/…"` or `"${NAME}/…"` is judged by the value of an
+  earlier `NAME=literal` or `export NAME=literal` statement in the same top-level `;`/`&&`/newline
+  list, the literal plain, quoted, or led by `~`, `~/` or `$HOME` as bash expands them, and the
+  replacement keeps the operand as typed for bash to expand. No value when the literal holds any
+  other expansion, a glob or brace byte, or an unquoted space; when the assignment is a command
+  prefix, inside a subshell, pipeline, function or substitution, or skippable by a failed `&&`;
+  when anything between could set, unset or read into the name (an assignment, loop variable,
+  `unset`, `read`, arithmetic, `${NAME:=…}`, a function, `eval`, `source`, `IFS`); when the use is
+  in a pipeline or has an operator, index or indirection; or when the variable is a flag, pattern
+  or script rather than a path.
+- Judge a command narrow first, as if none of `.claude`, other work trees or variables applied;
+  a block stands. Otherwise judge it again wide, and the wide verdict replaces the narrow one only
+  when it is a rewrite. Every deny comes from the narrow judgement.
 - Keep grep's exact case (`-s`, unless the original chose its own case) on a search whose exit
   status is read and on a count or file list; leave smart case only on a search whose hits the
   agent sees. A faithful exit status or count outranks smart case. rg's last `-i`/`-s`/`-S` wins;
@@ -43,7 +63,7 @@ or a blocked heredoc-to-stdin, is a dealbreaker.
 - Allow a read `lets` cannot reproduce exactly (a range `lets show` would cut, a search
   `--cap-exit-0` can't translate, anything past `--max-bytes`, a file named twice): the original
   command runs unmodified rather than losing the agent a read it needs. Also allow a path that is
-  a dotfile, a dot directory, a key or a credential, or that leaves the tree, whether as typed or
+  a dotfile, a dot directory, a key or a credential, or that is in no work tree, whether as typed or
   once `cd` and symlinks resolve. That statement runs as typed, and every other statement in the
   chain is still rewritten. A deny there withheld nothing, since its own `run:` line read the same
   file through `lets`. Also allow a glob this expansion cannot follow, or one that matches nothing,
@@ -70,7 +90,8 @@ or a blocked heredoc-to-stdin, is a dealbreaker.
 - Block a command whose stdout is consumed by another command.
 - Emit a block message without a copy-pasteable `lets` command in it.
 - Let a panic, I/O error or missing grammar surface as a block.
-- Let a dot path, a glob, a heredoc write or a `lets … | head` pipe turn a command into a deny.
+- Let a dot path, a `.claude` path, a path in another work tree, a variable, a glob, a heredoc
+  write or a `lets … | head` pipe turn a command into a deny.
 
 ```text
 ✅ DO    cat src/a.ts && cat src/b.ts            → rewrite (both harnesses): "lets show src/a.ts src/b.ts --all"
@@ -81,7 +102,13 @@ or a blocked heredoc-to-stdin, is a dealbreaker.
 ❌ DON'T $(cat VERSION)                          → deny  (data flow; must allow)
 ❌ DON'T sed -i 's/a/b/' f.ts                    → deny: "use lets"  (no runnable command)
 ✅ DO    the same sed -i                         → deny: "run: lets edit f.ts --old a --new b"
-✅ DO    cat .claude/plans/p.md && cat src/a.ts  → rewrite: "cat .claude/plans/p.md && lets show src/a.ts --all --no-header --no-numbers"
+✅ DO    cat .claude/plans/p.md && cat src/a.ts  → rewrite: "lets show .claude/plans/p.md src/a.ts --all --no-numbers"
+✅ DO    cat .env && cat src/a.ts                → rewrite: "cat .env && lets show src/a.ts --all --no-header --no-numbers"
+✅ DO    cat ~/.claude/settings.json             → allow  (`$HOME/.claude` is never read through `lets`)
+✅ DO    cat /home/u/dev/other/src/a.ts          → rewrite: "lets show /home/u/dev/other/src/a.ts --all --no-header --no-numbers"
+✅ DO    W=docs; cat $W/CALLS.md                 → rewrite: "W=docs; lets show $W/CALLS.md --all --no-header --no-numbers"
+❌ DON'T W=$(pwd); cat $W/a.ts                    → rewrite  (the value is not a literal; must allow)
+❌ DON'T sed -i 's/a/b/g' .claude/plans/p.md      → deny  (a `.claude` path only ever widens a rewrite)
 ✅ DO    cat src/*.ts  (every match plain)       → rewrite: "lets show src/*.ts --all --no-numbers"
 ✅ DO    cat > f.ts <<'EOF' … EOF                 → rewrite: "lets write --force f.ts <<'EOF' … EOF"
 ✅ DO    lets find cap src | head -20             → rewrite: "lets find cap src --head 20"

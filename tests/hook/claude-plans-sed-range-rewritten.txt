@@ -1,0 +1,8 @@
+COMMAND
+sed -n '1,3p' .claude/plans/p.md
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show .claude/plans/p.md:1-3 --no-header --no-numbers
+===END===
+COMPARE read

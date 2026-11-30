@@ -1,0 +1,4 @@
+COMMAND
+grep -rn Ship .claude/plans
+===END===
+VERDICT allow

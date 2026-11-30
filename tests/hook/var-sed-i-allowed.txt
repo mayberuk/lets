@@ -1,0 +1,4 @@
+COMMAND
+W=src; sed -i 's/a/b/g' $W/a.ts
+===END===
+VERDICT allow
