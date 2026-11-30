@@ -3,6 +3,6 @@ cat src/b.ts && cat .claude/plans/p.md
 ===END===
 VERDICT rewrite
 REPLACEMENT
-run: lets show src/b.ts --all --no-header --no-numbers && cat .claude/plans/p.md
+run: lets show src/b.ts .claude/plans/p.md --all --no-numbers
 ===END===
-COMPARE chain
+COMPARE read

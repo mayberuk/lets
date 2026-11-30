@@ -97,6 +97,22 @@ const XARGS_FLAGS: &[&str] = &[
 /// `claude_code` is set for Claude Code, whose settings hold the rules a rewrite or a suggested
 /// command must not get around; Codex judges a rewritten command with its own approval and sandbox.
 pub fn classify_command(command: &str, cwd: &str, claude_code: Option<&Sources>) -> Verdict {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    classify_at_home(command, cwd, home.as_deref(), claude_code)
+}
+
+/// The wide judgement only ever stands as a rewrite, so a `.claude` path, another tree or a
+/// variable never turns a command into a deny, and a deny's `run:` line never names a variable its
+/// own call would not set. A narrow block skips it: widening loosens which paths a read may name,
+/// never whether an edit has an exact translation, so it cannot turn that block into a rewrite.
+fn classify_at_home(
+    command: &str,
+    cwd: &str,
+    home: Option<&Path>,
+    claude_code: Option<&Sources>,
+) -> Verdict {
     let cwd = normalize(Path::new(cwd));
     // A relative cwd would make every path look in-tree.
     if !cwd.is_absolute() {
@@ -132,12 +148,55 @@ pub fn classify_command(command: &str, cwd: &str, claude_code: Option<&Sources>)
         },
         _ => return Verdict::Allow,
     };
-    let dirs = Dirs {
+    let narrow = Dirs {
         root: &bound,
         base: &base,
+        wide: None,
     };
+    let verdict = decide(
+        &statements,
+        command,
+        root,
+        &cwd,
+        narrow,
+        cd.clone(),
+        claude_code,
+    );
+    if matches!(verdict, Verdict::Block { .. }) {
+        return verdict;
+    }
+    let config: Vec<PathBuf> = home
+        .into_iter()
+        .flat_map(|home| [Some(home.to_path_buf()), std::fs::canonicalize(home).ok()])
+        .flatten()
+        .map(|home| home.join(".claude"))
+        .collect();
+    let assignments = assignments(&statements, command, root, home);
+    let wide = Dirs {
+        wide: Some(Wide {
+            config: &config,
+            assignments: &assignments,
+            vars: &[],
+            trees: true,
+        }),
+        ..narrow
+    };
+    match decide(&statements, command, root, &cwd, wide, cd, claude_code) {
+        rewrite @ Verdict::Rewrite { .. } => rewrite,
+        _ => verdict,
+    }
+}
 
-    let (findings, segments) = classify_statements(&statements, command, dirs);
+fn decide(
+    statements: &[Statement<'_>],
+    command: &str,
+    root: Node,
+    cwd: &Path,
+    dirs: Dirs,
+    cd: Option<String>,
+    claude_code: Option<&Sources>,
+) -> Verdict {
+    let (findings, segments) = classify_statements(statements, command, dirs);
     let (findings, segments) = without_repeated_reads(findings, segments, dirs);
     let operators = operators(&segments, command);
     let unread = unread_statuses(&segments, operators.as_deref(), &findings, root, command);
@@ -147,7 +206,7 @@ pub fn classify_command(command: &str, cwd: &str, claude_code: Option<&Sources>)
     }
     let (notes, prefix) = notes(cd, &findings);
     if let Some(sources) = claude_code
-        && left_to_claude_code(&findings, dirs, &cwd, sources)
+        && left_to_claude_code(&findings, dirs, cwd, sources)
     {
         return Verdict::Allow;
     }
@@ -203,8 +262,15 @@ fn classify_statements(
 ) -> (Vec<Finding>, Vec<Segment>) {
     let mut findings = Vec::new();
     let mut segments = Vec::with_capacity(statements.len());
-    for Statement { node, redirected } in statements {
+    for (at, Statement { node, redirected }) in statements.iter().enumerate() {
         let before = findings.len();
+        let dirs = Dirs {
+            wide: dirs.wide.map(|wide| Wide {
+                vars: wide.assignments.get(at).map_or(&[], Vec::as_slice),
+                ..wide
+            }),
+            ..dirs
+        };
         let replaced = match redirected {
             Some(owner) => {
                 classify_redirected(*owner, Some(*node), command, dirs, None, &mut findings)
@@ -537,12 +603,11 @@ fn written(
 /// and not a dotfile, key or credential, judged as `fit` judges a read's.
 fn searches_in_tree(operands: &[Word], dirs: Dirs) -> bool {
     if operands.is_empty() {
-        return resolved_inside(dirs.base, dirs.root) == Some(true);
+        return resolved_inside(dirs.base, dirs) == Some(true);
     }
     operands.iter().all(|operand| {
         rewritable(operand, dirs)
-            && (operand.glob
-                || resolved_inside(&dirs.base.join(&operand.text), dirs.root) == Some(true))
+            && (operand.glob || resolved_inside(&dirs.base.join(&operand.text), dirs) == Some(true))
     })
 }
 
@@ -569,11 +634,50 @@ fn splice(src: &str, replacements: &[Replacement]) -> Option<String> {
 }
 
 /// `base` is where operands resolve, after a leading `cd`; `root` bounds them: the event's cwd, or
-/// the tree `lets` bounds by after a `cd` that leaves it or enters a nested checkout.
+/// the tree `lets` bounds by after a `cd` that leaves it or enters a nested checkout. `wide` is
+/// `None` on the judgement every deny is decided under, which resolves no variable and holds every
+/// path to `root`.
 #[derive(Clone, Copy)]
 struct Dirs<'a> {
     root: &'a Path,
     base: &'a Path,
+    wide: Option<Wide<'a>>,
+}
+
+/// What a rewrite may also read: a `.claude` directory below a work tree, a path in another work
+/// tree when `trees` is set, and an operand through a variable `vars` holds.
+#[derive(Clone, Copy)]
+struct Wide<'a> {
+    /// `$HOME/.claude`, as written and once symlinks resolve: never read through `lets`.
+    config: &'a [PathBuf],
+    /// Per statement, as `assignments` returns them.
+    assignments: &'a [Vec<(String, String)>],
+    vars: &'a [(String, String)],
+    trees: bool,
+}
+
+impl<'a> Dirs<'a> {
+    fn narrow(self) -> Dirs<'a> {
+        Dirs { wide: None, ..self }
+    }
+
+    /// `lets write` and `lets edit` refuse a path outside the tree of their own cwd.
+    fn for_writes(self) -> Dirs<'a> {
+        Dirs {
+            wide: self.wide.map(|wide| Wide {
+                trees: false,
+                ..wide
+            }),
+            ..self
+        }
+    }
+
+    fn without_vars(self) -> Dirs<'a> {
+        Dirs {
+            wide: self.wide.map(|wide| Wide { vars: &[], ..wide }),
+            ..self
+        }
+    }
 }
 
 /// `redirected` is the list tree-sitter-bash hangs the redirects on in
@@ -715,7 +819,7 @@ fn rewrite(findings: &[Finding], prefix: &str, dirs: Dirs) -> Option<String> {
             }
         }
     }
-    if targets.is_empty() || fit(&reads, dirs.root) != Fit::Exact {
+    if targets.is_empty() || fit(&reads, dirs) != Fit::Exact {
         return None;
     }
     let mut command = format!("{prefix}lets show {}", targets.join(" "));
@@ -745,8 +849,8 @@ enum Fit {
 /// Reads each file as `lets show` will, so a rewrite stands only when its output holds every line
 /// the read prints: a readable text file, under the byte cap, no line cut, no range starting past
 /// the end.
-fn fit(reads: &[(PathBuf, Extent)], root: &Path) -> Fit {
-    let Ok(real_root) = std::fs::canonicalize(root) else {
+fn fit(reads: &[(PathBuf, Extent)], dirs: Dirs) -> Fit {
+    let Ok(real_root) = std::fs::canonicalize(dirs.root) else {
         return Fit::Refused;
     };
     let mut real = Vec::with_capacity(reads.len());
@@ -756,9 +860,8 @@ fn fit(reads: &[(PathBuf, Extent)], root: &Path) -> Fit {
             missing = true;
             continue;
         };
-        match resolved.strip_prefix(&real_root) {
-            Ok(inside) if !is_sensitive(inside) => {},
-            _ => return Fit::Refused,
+        if refuses(dirs, &resolved, &real_root) {
+            return Fit::Refused;
         }
         real.push((resolved, *extent));
     }
@@ -830,7 +933,7 @@ fn left_as_typed(found: &[Finding], dirs: Dirs) -> bool {
             Finding::Find { operands, .. } => {
                 if operands.is_empty()
                     && (sensitive_or_outside(".", dirs)
-                        || resolved_inside(dirs.base, dirs.root) == Some(false))
+                        || resolved_inside(dirs.base, dirs) == Some(false))
                 {
                     return true;
                 }
@@ -838,8 +941,7 @@ fn left_as_typed(found: &[Finding], dirs: Dirs) -> bool {
                     if sensitive_or_outside(&operand.text, dirs)
                         || operand.glob && !glob_rewritable(operand, dirs)
                         || !operand.glob
-                            && resolved_inside(&dirs.base.join(&operand.text), dirs.root)
-                                == Some(false)
+                            && resolved_inside(&dirs.base.join(&operand.text), dirs) == Some(false)
                     {
                         return true;
                     }
@@ -848,13 +950,13 @@ fn left_as_typed(found: &[Finding], dirs: Dirs) -> bool {
             Finding::Edit { operands, .. } => {
                 if operands
                     .iter()
-                    .any(|operand| written_outside(operand, dirs))
+                    .any(|operand| written_outside(operand, dirs.narrow()))
                 {
                     return true;
                 }
             },
             Finding::Write { operand, .. } => {
-                if written_outside(operand, dirs) {
+                if written_outside(operand, dirs.for_writes()) {
                     return true;
                 }
             },
@@ -864,7 +966,7 @@ fn left_as_typed(found: &[Finding], dirs: Dirs) -> bool {
     if reads.is_empty() {
         return false;
     }
-    match fit(&reads, dirs.root) {
+    match fit(&reads, dirs) {
         Fit::Exact => false,
         Fit::Unreproducible => every_extent,
         Fit::Refused => true,
@@ -874,23 +976,50 @@ fn left_as_typed(found: &[Finding], dirs: Dirs) -> bool {
 /// A dotfile, key or credential, or a path outside the tree, as typed or once it is joined to the
 /// directory a `cd` moved to.
 fn sensitive_or_outside(typed: &str, dirs: Dirs) -> bool {
-    if typed.starts_with('~') || is_sensitive(Path::new(typed)) {
+    if typed.starts_with('~') || sensitive(Path::new(typed), dirs.wide.is_some()) {
         return true;
     }
-    normalize(&dirs.base.join(typed))
-        .strip_prefix(dirs.root)
-        .ok()
-        .is_none_or(is_sensitive)
+    refuses(dirs, &normalize(&dirs.base.join(typed)), dirs.root)
 }
 
-/// `Some(true)` when `path` resolves inside the real root and is not a dotfile, key or credential
-/// there; `None` when it does not resolve.
-fn resolved_inside(path: &Path, root: &Path) -> Option<bool> {
+/// `path` and `root` are both as written or both resolved. True when `path` is outside `root` and,
+/// on the wide judgement, outside every work tree, or is a dotfile, key or credential below the
+/// one it is in. Only the wide judgement lets a `.claude` directory below a work tree through.
+fn refuses(dirs: Dirs, path: &Path, root: &Path) -> bool {
+    let Some(wide) = dirs.wide else {
+        return path.strip_prefix(root).ok().is_none_or(is_sensitive);
+    };
+    if wide.config.iter().any(|config| path.starts_with(config)) {
+        return true;
+    }
+    let (inside, below_a_tree) = match path.strip_prefix(root) {
+        Ok(inside) => (inside, false),
+        Err(_) if wide.trees => match work_tree(path).and_then(|tree| path.strip_prefix(tree).ok())
+        {
+            Some(inside) => (inside, true),
+            None => return true,
+        },
+        Err(_) => return true,
+    };
+    if !is_sensitive(inside) {
+        return false;
+    }
+    // A directory under `.claude` stays refused: a search there walks its dotfiles too.
+    let claude_dirs = (below_a_tree || work_tree(root).is_some()) && !path.is_dir();
+    !claude_dirs || sensitive(inside, true)
+}
+
+/// The nearest directory, `path` itself included, holding a `.git`: a work tree's root.
+fn work_tree(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+}
+
+/// `Some(true)` when `path` resolves somewhere `dirs` lets a rewrite read; `None` when it does not
+/// resolve.
+fn resolved_inside(path: &Path, dirs: Dirs) -> Option<bool> {
     let real = std::fs::canonicalize(path).ok()?;
-    Some(std::fs::canonicalize(root).is_ok_and(|real_root| {
-        real.strip_prefix(real_root)
-            .is_ok_and(|inside| !is_sensitive(inside))
-    }))
+    Some(std::fs::canonicalize(dirs.root).is_ok_and(|real_root| !refuses(dirs, &real, &real_root)))
 }
 
 /// A write destination resolves through the file, or through its directory when the file is new.
@@ -900,8 +1029,15 @@ fn written_outside(word: &Word, dirs: Dirs) -> bool {
         return true;
     }
     let path = dirs.base.join(&word.text);
-    resolved_inside(&path, dirs.root).or_else(|| resolved_inside(path.parent()?, dirs.root))
-        == Some(false)
+    resolved_inside(&path, dirs).or_else(|| {
+        let real = std::fs::canonicalize(path.parent()?)
+            .ok()?
+            .join(path.file_name()?);
+        Some(
+            std::fs::canonicalize(dirs.root)
+                .is_ok_and(|real_root| !refuses(dirs, &real, &real_root)),
+        )
+    }) == Some(false)
 }
 
 /// The paths `word` names, relative to `base` as typed, as bash expands them with nullglob,
@@ -967,7 +1103,7 @@ fn rewritable_match(path: &Path, dirs: Dirs) -> bool {
         && path
             .to_str()
             .is_some_and(|typed| !sensitive_or_outside(typed, dirs))
-        && resolved_inside(&joined, dirs.root) == Some(true)
+        && resolved_inside(&joined, dirs) == Some(true)
 }
 
 /// True when a path a finding names is one Claude Code's own deny or ask rules cover, or when those
@@ -1105,6 +1241,7 @@ fn classify_displayed(
 ) -> bool {
     match node.kind() {
         "pipeline" => {
+            let dirs = dirs.without_vars();
             let mut cursor = node.walk();
             let stages: Vec<Node> = node.children(&mut cursor).filter(Node::is_named).collect();
             if let Some(finding) = cat_head_pipeline(&stages, src, dirs)
@@ -1242,7 +1379,7 @@ fn writes_as_lets_write(
     use std::os::unix::fs::MetadataExt as _;
 
     if destination.glob
-        || in_tree(dirs, &destination.text).is_none()
+        || in_tree(dirs.narrow(), &destination.text).is_none()
         || !matches!(operator, ">" | ">|")
     {
         return false;
@@ -1395,10 +1532,11 @@ fn classify_simple(
     let Some(head) = node.child_by_field_name("name").and_then(|n| text(n, src)) else {
         return;
     };
+    let vars = dirs.wide.map_or(&[][..], |wide| wide.vars);
     let mut cursor = node.walk();
     let Some(words) = node
         .children_by_field_name("argument", &mut cursor)
-        .map(|argument| literal(argument, src))
+        .map(|argument| literal(argument, src).or_else(|| substituted(argument, src, vars)))
         .collect::<Option<Vec<Word>>>()
     else {
         return;
@@ -1459,7 +1597,9 @@ fn classify_simple(
             let Some(operands) = operands(&words, XARGS_FLAGS) else {
                 return;
             };
-            if operands.first().map(|operand| operand.text.as_str()) != Some("cat") {
+            if operands.first().map(|operand| operand.text.as_str()) != Some("cat")
+                || operands.iter().any(|operand| operand.typed.is_some())
+            {
                 return;
             }
             let Some(producer) = producer else {
@@ -1500,6 +1640,9 @@ fn classify_find(
     let Some((pattern, candidates)) = operands.split_first() else {
         return;
     };
+    if pattern.typed.is_some() {
+        return;
+    }
     // A pathless `grep`, and an `rg` after a pipe, read stdin rather than the tree.
     if candidates.is_empty() && (head == "grep" || producer.is_some()) {
         return;
@@ -1844,12 +1987,12 @@ fn classify_sed_i(words: &[Word], dirs: Dirs, findings: &mut Vec<Finding>) {
     let [script, paths @ ..] = operands.as_slice() else {
         return;
     };
-    if paths.is_empty() || script.glob {
+    if paths.is_empty() || script.glob || script.typed.is_some() {
         return;
     }
     if paths
         .iter()
-        .any(|path| path.glob || in_tree(dirs, &path.text).is_none())
+        .any(|path| path.glob || in_tree(dirs.narrow(), &path.text).is_none())
     {
         return;
     }
@@ -1919,7 +2062,7 @@ fn classify_sed_n(words: &[Word], arguments: &[&str], dirs: Dirs, findings: &mut
     let [script, path] = operands.as_slice() else {
         return;
     };
-    if script.glob || in_tree(dirs, &path.text).is_none() {
+    if script.glob || script.typed.is_some() || in_tree(dirs, &path.text).is_none() {
         return;
     }
 
@@ -1958,7 +2101,8 @@ fn classify_sed_n(words: &[Word], arguments: &[&str], dirs: Dirs, findings: &mut
     }
 }
 
-/// `None` when an operand is `-`, stdin rather than a path.
+/// `None` when an operand is `-`, stdin rather than a path, or when a flag or its value comes from
+/// a variable.
 fn operands<'w>(words: &'w [Word], value_flags: &[&str]) -> Option<Vec<&'w Word>> {
     let mut operands = Vec::new();
     let mut skip = false;
@@ -1966,6 +2110,9 @@ fn operands<'w>(words: &'w [Word], value_flags: &[&str]) -> Option<Vec<&'w Word>
     for word in words {
         let argument = &word.text;
         if skip {
+            if word.typed.is_some() {
+                return None;
+            }
             skip = false;
             continue;
         }
@@ -1978,6 +2125,9 @@ fn operands<'w>(words: &'w [Word], value_flags: &[&str]) -> Option<Vec<&'w Word>
                 return None;
             }
             if argument.starts_with('-') {
+                if word.typed.is_some() {
+                    return None;
+                }
                 skip = value_flags.contains(&argument.as_str());
                 continue;
             }
@@ -2030,18 +2180,27 @@ fn rewritable(operand: &Word, dirs: Dirs) -> bool {
         && glob_rewritable(operand, dirs)
 }
 
-/// A dotfile, or a key, secret or credential by name: a backstop for reads no user rule names,
-/// kept a deny the agent sees.
 fn is_sensitive(path: &Path) -> bool {
-    let secret = path.components().any(|component| match component {
-        Component::Normal(name) => {
-            let name = name.as_encoded_bytes();
-            name.starts_with(b".")
-                || name.eq_ignore_ascii_case(b"secret")
-                || name.eq_ignore_ascii_case(b"secrets")
-        },
-        _ => false,
-    });
+    sensitive(path, false)
+}
+
+/// A dotfile, or a key, secret or credential by name: a backstop for reads no user rule names,
+/// kept a deny the agent sees. `claude_dirs` lets a directory named exactly `.claude` through.
+fn sensitive(path: &Path, claude_dirs: bool) -> bool {
+    let last = path.components().count();
+    let secret = path
+        .components()
+        .enumerate()
+        .any(|(at, component)| match component {
+            Component::Normal(name) => {
+                let claude = claude_dirs && at + 1 < last && name == ".claude";
+                let name = name.as_encoded_bytes();
+                name.starts_with(b".") && !claude
+                    || name.eq_ignore_ascii_case(b"secret")
+                    || name.eq_ignore_ascii_case(b"secrets")
+            },
+            _ => false,
+        });
     let name = path
         .file_name()
         .map_or(&[][..], std::ffi::OsStr::as_encoded_bytes);
@@ -2074,6 +2233,10 @@ fn is_sensitive(path: &Path) -> bool {
 /// A glob stays unquoted to expand as the original did, but only a portable one with no suffix:
 /// a range would bind to the last file. `target` is set when `lets` parses `word` as a target.
 fn path_argument(word: &Word, suffix: &str, target: Option<&Path>) -> Option<String> {
+    if let Some(typed) = &word.typed {
+        let names_itself = target.is_none_or(|base| names_itself(&word.text, suffix, base));
+        return names_itself.then(|| format!("{typed}{suffix}"));
+    }
     if word.glob {
         let plain = suffix.is_empty()
             && word
@@ -2511,10 +2674,13 @@ fn text<'a>(node: Node, src: &'a str) -> Option<&'a str> {
 }
 
 /// `text` is what the command receives; `glob` is set when an unquoted part of it expands.
+/// `typed` is the word as written when `text` came through a variable, so a rewrite keeps it for
+/// bash to expand.
 #[derive(Debug, Clone)]
 struct Word {
     text: String,
     glob: bool,
+    typed: Option<String>,
 }
 
 const GLOB_BYTES: [char; 4] = ['*', '?', '[', '{'];
@@ -2524,6 +2690,7 @@ fn literal(node: Node, src: &str) -> Option<Word> {
     let quoted = |text: &str| Word {
         text: text.to_owned(),
         glob: false,
+        typed: None,
     };
     match node.kind() {
         "word" => text(node, src).and_then(unquoted_word),
@@ -2541,6 +2708,7 @@ fn literal(node: Node, src: &str) -> Option<Word> {
             text(node, src).map(|t| Word {
                 text: double_quoted(unquote(t, '"')),
                 glob: false,
+                typed: None,
             })
         },
         "concatenation" => {
@@ -2562,6 +2730,7 @@ fn literal(node: Node, src: &str) -> Option<Word> {
             Some(Word {
                 text: parts.into_iter().map(|part| part.text).collect(),
                 glob,
+                typed: None,
             })
         },
         _ => None,
@@ -2589,7 +2758,11 @@ fn unquoted_word(raw: &str) -> Option<Word> {
             },
         }
     }
-    (!(glob && escaped_glob)).then_some(Word { text, glob })
+    (!(glob && escaped_glob)).then_some(Word {
+        text,
+        glob,
+        typed: None,
+    })
 }
 
 /// Inside double quotes the backslash goes only before `\`, `"`, `$`, a backtick or a newline.
@@ -2616,7 +2789,350 @@ fn unquote(text: &str, quote: char) -> &str {
         .unwrap_or(text)
 }
 
-/// Lexical, so a write destination that does not exist yet resolves like one that does.
+/// `$NAME` or `${NAME}` and nothing more: no operator, index, length or indirection.
+fn expansion_name<'s>(node: Node, src: &'s str) -> Option<&'s str> {
+    let mut cursor = node.walk();
+    let mut children = node.named_children(&mut cursor);
+    let (Some(variable), None) = (children.next(), children.next()) else {
+        return None;
+    };
+    if variable.kind() != "variable_name" {
+        return None;
+    }
+    let name = text(variable, src)?;
+    let whole = text(node, src)?;
+    let plain = match node.kind() {
+        "simple_expansion" => whole.strip_prefix('$') == Some(name),
+        "expansion" => {
+            whole
+                .strip_prefix("${")
+                .and_then(|rest| rest.strip_suffix('}'))
+                == Some(name)
+        },
+        _ => false,
+    };
+    plain.then_some(name)
+}
+
+/// The word an operand that reads a variable `vars` holds expands to, kept with its text as
+/// written. `None` for any other expansion, a glob, a `~`, or an unquoted value bash would split.
+fn substituted(node: Node, src: &str, vars: &[(String, String)]) -> Option<Word> {
+    if vars.is_empty() {
+        return None;
+    }
+    let lookup = |part: Node| {
+        let name = expansion_name(part, src)?;
+        vars.iter()
+            .find(|(held, _)| held == name)
+            .map(|(_, value)| value.clone())
+    };
+    let mut cursor = node.walk();
+    let parts: Vec<Node> = if node.kind() == "concatenation" {
+        node.named_children(&mut cursor).collect()
+    } else {
+        vec![node]
+    };
+    let mut expanded = String::new();
+    let mut substitutions = 0;
+    for part in parts {
+        match part.kind() {
+            "simple_expansion" | "expansion" => {
+                let value = lookup(part)?;
+                if value.contains([' ', '\t', '\n']) {
+                    return None;
+                }
+                expanded.push_str(&value);
+                substitutions += 1;
+            },
+            "string" => {
+                let (value, count) = double_quoted_with(part, src, &lookup)?;
+                expanded.push_str(&value);
+                substitutions += count;
+            },
+            "word" => {
+                let raw = text(part, src)?;
+                let word = unquoted_word(raw)?;
+                if raw.starts_with('~') || word.glob {
+                    return None;
+                }
+                expanded.push_str(&word.text);
+            },
+            "raw_string" => expanded.push_str(unquote(text(part, src)?, '\'')),
+            "number" => expanded.push_str(text(part, src)?),
+            _ => return None,
+        }
+    }
+    (substitutions > 0).then(|| Word {
+        text: expanded,
+        glob: false,
+        typed: text(node, src).map(str::to_owned),
+    })
+}
+
+/// A double-quoted string's value with each expansion in it replaced by `value`, and how many
+/// there were; `None` when `value` refuses one or the string holds anything else.
+fn double_quoted_with(
+    string: Node,
+    src: &str,
+    mut value: impl FnMut(Node) -> Option<String>,
+) -> Option<(String, usize)> {
+    let inner = src.get(string.byte_range())?;
+    if inner.len() < 2 || !inner.starts_with('"') || !inner.ends_with('"') {
+        return None;
+    }
+    let (start, end) = (string.start_byte() + 1, string.end_byte() - 1);
+    let mut out = String::new();
+    let mut at = start;
+    let mut count = 0;
+    let mut cursor = string.walk();
+    for child in string.named_children(&mut cursor) {
+        match child.kind() {
+            "string_content" => {},
+            "simple_expansion" | "expansion" => {
+                out.push_str(&double_quoted(src.get(at..child.start_byte())?));
+                out.push_str(&value(child)?);
+                at = child.end_byte();
+                count += 1;
+            },
+            _ => return None,
+        }
+    }
+    out.push_str(&double_quoted(src.get(at..end)?));
+    Some((out, count))
+}
+
+/// Builtins that can set, unset or rebind a variable named among their arguments.
+const ASSIGNING_BUILTINS: &[&str] = &[
+    "read",
+    "readarray",
+    "mapfile",
+    "getopts",
+    "printf",
+    "let",
+    "trap",
+    "unset",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+    "export",
+    "builtin",
+    "command",
+    "wait",
+];
+
+/// Per statement, the variables a literal top-level `NAME=…` or `export NAME=…` before it set and
+/// nothing since could have changed or skipped. Empty throughout when anything in the command could
+/// set a variable unseen: a function, `eval`, `source`, `.`, or a change to `IFS`, which decides
+/// how an unquoted value splits.
+fn assignments(
+    statements: &[Statement<'_>],
+    src: &str,
+    root: Node,
+    home: Option<&Path>,
+) -> Vec<Vec<(String, String)>> {
+    let none = || vec![Vec::new(); statements.len()];
+    let assigns = |node: Node| matches!(node.kind(), "variable_assignment" | "declaration_command");
+    if !statements.iter().any(|statement| assigns(statement.node))
+        || src.contains("IFS")
+        || runs_unseen_code(root, src)
+    {
+        return none();
+    }
+    // Each held name, its value, and whether a failed `&&` before it could have skipped it.
+    let mut held: Vec<(String, String, bool)> = Vec::new();
+    let mut out = Vec::with_capacity(statements.len());
+    let mut previous_end = 0;
+    for statement in statements {
+        let Some(gap) = src.get(previous_end..statement.node.start_byte()) else {
+            return none();
+        };
+        let operator = joining_operator(gap);
+        match operator {
+            Joined::After | Joined::Or => held.retain(|(.., conditional)| !conditional),
+            Joined::And => {},
+            Joined::Other => held.clear(),
+        }
+        held.retain(|(name, ..)| {
+            !touches(statement.node, src, name)
+                && statement
+                    .redirected
+                    .is_none_or(|owner| !touches(owner, src, name))
+        });
+        out.push(
+            held.iter()
+                .map(|(name, value, _)| (name.clone(), value.clone()))
+                .collect(),
+        );
+        if matches!(operator, Joined::After | Joined::And)
+            && let Some((name, value)) = literal_assignment(statement.node, src, home)
+        {
+            held.retain(|(held, ..)| *held != name);
+            held.push((name, value, operator == Joined::And));
+        }
+        previous_end = statement.redirected.unwrap_or(statement.node).end_byte();
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joined {
+    /// `;`, a newline, or the start of the command: runs whatever came before did.
+    After,
+    And,
+    Or,
+    Other,
+}
+
+/// The operator that ends `gap`: the text since the previous statement, or since the start of the
+/// command, a leading `cd` included.
+fn joining_operator(gap: &str) -> Joined {
+    let trimmed = gap.trim_end();
+    if trimmed.ends_with("&&") {
+        Joined::And
+    } else if trimmed.ends_with("||") {
+        Joined::Or
+    } else if trimmed.ends_with(";;") || trimmed.ends_with(['&', '|']) {
+        Joined::Other
+    } else if trimmed.ends_with(';') || trimmed.is_empty() || gap[trimmed.len()..].contains('\n') {
+        Joined::After
+    } else {
+        Joined::Other
+    }
+}
+
+fn runs_unseen_code(node: Node, src: &str) -> bool {
+    let unseen = match node.kind() {
+        "function_definition" => true,
+        "command" => matches!(
+            node.child_by_field_name("name").and_then(|n| text(n, src)),
+            Some("eval" | "source" | ".")
+        ),
+        _ => false,
+    };
+    let mut cursor = node.walk();
+    unseen
+        || node
+            .named_children(&mut cursor)
+            .any(|child| runs_unseen_code(child, src))
+}
+
+/// True when `node` may assign, unset or rebind `name` anywhere inside it: an assignment or loop
+/// variable, arithmetic, an expansion with an operator, or a builtin naming it.
+fn touches(node: Node, src: &str, name: &str) -> bool {
+    let named = || text(node, src).is_some_and(|whole| whole.contains(name));
+    let touched = match node.kind() {
+        "variable_name" => {
+            text(node, src) == Some(name)
+                && node
+                    .parent()
+                    .is_none_or(|parent| !matches!(parent.kind(), "simple_expansion" | "expansion"))
+        },
+        "expansion" => expansion_name(node, src).is_none() && named(),
+        "unset_command" | "declaration_command" => named(),
+        "command" => {
+            node.child_by_field_name("name")
+                .and_then(|n| text(n, src))
+                .is_some_and(|head| ASSIGNING_BUILTINS.contains(&head))
+                && named()
+        },
+        _ => false,
+    };
+    let mut cursor = node.walk();
+    touched
+        || node
+            .named_children(&mut cursor)
+            .any(|child| touches(child, src, name))
+}
+
+/// `NAME=value` or `export NAME=value` as a statement of its own, with the value bash assigns.
+fn literal_assignment(node: Node, src: &str, home: Option<&Path>) -> Option<(String, String)> {
+    let assignment = match node.kind() {
+        "variable_assignment" => node,
+        "declaration_command" => {
+            let mut cursor = node.walk();
+            let mut children = node.named_children(&mut cursor);
+            let (Some(only), None) = (children.next(), children.next()) else {
+                return None;
+            };
+            if !text(node, src)?.starts_with("export ") || only.kind() != "variable_assignment" {
+                return None;
+            }
+            only
+        },
+        _ => return None,
+    };
+    let name = assignment.child_by_field_name("name")?;
+    let value = assignment.child_by_field_name("value")?;
+    // `+=` appends, and a subscript sets one element.
+    if name.kind() != "variable_name" || src.get(name.end_byte()..value.start_byte())? != "=" {
+        return None;
+    }
+    let value = assigned_value(value, src, home)?;
+    Some((text(name, src)?.to_owned(), value))
+}
+
+/// Bash's value for an assignment of plain, quoted or escaped text, led at most by `~`, `~/` or
+/// `$HOME`. `None` for any other expansion or substitution, an empty value, or one holding a glob
+/// or brace byte, which an unquoted use would expand.
+fn assigned_value(node: Node, src: &str, home: Option<&Path>) -> Option<String> {
+    let home = || home.and_then(Path::to_str).map(str::to_owned);
+    let mut cursor = node.walk();
+    let parts: Vec<Node> = if node.kind() == "concatenation" {
+        node.named_children(&mut cursor).collect()
+    } else {
+        vec![node]
+    };
+    let mut value = String::new();
+    for (at, part) in parts.into_iter().enumerate() {
+        match part.kind() {
+            "word" => {
+                let mut raw = text(part, src)?;
+                if at == 0
+                    && let Some(rest) = raw.strip_prefix('~')
+                {
+                    if !(rest.is_empty() || rest.starts_with('/')) {
+                        return None;
+                    }
+                    value.push_str(&home()?);
+                    raw = rest;
+                }
+                // `~` after a `:` expands too.
+                if raw.contains('~') {
+                    return None;
+                }
+                let word = unquoted_word(raw)?;
+                if word.glob {
+                    return None;
+                }
+                value.push_str(&word.text);
+            },
+            "number" => value.push_str(text(part, src)?),
+            "raw_string" => value.push_str(unquote(text(part, src)?, '\'')),
+            "string" => {
+                let start = part.start_byte() + 1;
+                let (quoted, _) = double_quoted_with(part, src, |inner| {
+                    let leads = at == 0 && inner.start_byte() == start;
+                    (leads && expansion_name(inner, src) == Some("HOME"))
+                        .then(home)
+                        .flatten()
+                })?;
+                value.push_str(&quoted);
+            },
+            "simple_expansion" | "expansion" if at == 0 => {
+                if expansion_name(part, src) != Some("HOME") {
+                    return None;
+                }
+                value.push_str(&home()?);
+            },
+            _ => return None,
+        }
+    }
+    (!value.is_empty() && !value.contains(GLOB_BYTES) && !value.contains('}')).then_some(value)
+}
+
+/// Lexical, so a write destination that does not exist yet resolves like one that does. The wide
+/// judgement also takes a path in any work tree.
 fn in_tree(dirs: Dirs, candidate: &str) -> Option<String> {
     // `~` needs `$HOME`, which the event does not carry.
     if candidate.starts_with('~') {
@@ -2627,9 +3143,12 @@ fn in_tree(dirs: Dirs, candidate: &str) -> Option<String> {
     } else {
         dirs.base.join(candidate)
     };
-    normalize(&joined)
-        .starts_with(dirs.root)
-        .then(|| candidate.to_owned())
+    let joined = normalize(&joined);
+    (joined.starts_with(dirs.root)
+        || dirs
+            .wide
+            .is_some_and(|wide| wide.trees && work_tree(&joined).is_some()))
+    .then(|| candidate.to_owned())
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -2679,7 +3198,20 @@ mod tests {
     /// `src/n.txt` holds `n1` to `n10`; `.git` stops the search for a repository's local settings
     /// at the tree.
     fn tree() -> TempDir {
-        let tree = TempDir::new().expect("a temp tree");
+        filled(TempDir::new().expect("a temp tree"))
+    }
+
+    /// `tree` under a name with no leading `.`, so an absolute path into it names no dot directory.
+    fn plain_tree() -> TempDir {
+        filled(
+            tempfile::Builder::new()
+                .prefix("lets-hook-")
+                .tempdir()
+                .expect("a temp tree"),
+        )
+    }
+
+    fn filled(tree: TempDir) -> TempDir {
         for file in FILES {
             write(&tree, file, "x\n");
         }
@@ -2988,15 +3520,15 @@ mod tests {
     fn a_dotfile_read_in_a_chain_runs_as_typed_beside_the_rewritten_read() {
         let tree = tree();
         write(&tree, ".env", "K=v\n");
-        write(&tree, ".claude/plans/p.md", "plan\n");
+        write(&tree, ".claude/.credentials.json", "{}\n");
         for (command, rewrite) in [
             (
                 "cat .env && cat src/a.ts && ls",
                 "cat .env && lets show src/a.ts --all --no-header --no-numbers && ls",
             ),
             (
-                "cat src/a.ts && cat .claude/plans/p.md",
-                "lets show src/a.ts --all --no-header --no-numbers && cat .claude/plans/p.md",
+                "cat src/a.ts && cat .claude/.credentials.json",
+                "lets show src/a.ts --all --no-header --no-numbers && cat .claude/.credentials.json",
             ),
         ] {
             assert_eq!(
@@ -3402,7 +3934,6 @@ mod tests {
             "head .env",
             "sed -n '5p' .env",
             "cat src/a.ts .env",
-            "cat .claude/plans/p.md",
             "cat .claude-plugin/plugin.json",
         ] {
             assert_eq!(claude_code(command), Verdict::Allow, "{command}");
@@ -5119,6 +5650,7 @@ mod tests {
         let dirs = Dirs {
             root: cwd,
             base: cwd,
+            wide: None,
         };
 
         assert_eq!(in_tree(dirs, "./src/a.ts"), Some("./src/a.ts".to_owned()));
@@ -5136,6 +5668,7 @@ mod tests {
         let dirs = Dirs {
             root: Path::new(CWD),
             base: Path::new("/repo/src"),
+            wide: None,
         };
 
         assert_eq!(in_tree(dirs, "../notes.md"), Some("../notes.md".to_owned()));
@@ -5156,6 +5689,7 @@ mod tests {
             .map(|a| Word {
                 text: (*a).to_owned(),
                 glob: false,
+                typed: None,
             })
             .collect();
 
@@ -5312,16 +5846,35 @@ mod tests {
     }
 
     #[test]
-    fn a_read_leaving_the_checkout_a_cd_moved_to_or_a_cd_that_does_not_resolve_runs_as_typed() {
+    fn a_read_in_any_checkout_is_rewritten_but_an_edit_leaving_the_one_a_cd_moved_to_runs_as_typed()
+    {
         let parent = checkouts();
         let main = parent.path().join("main");
         let main = main.to_str().expect("a utf-8 temp path");
+        for (command, replacement) in [
+            (
+                "cd ../wt && cat ../main/m.ts",
+                "cd ../wt && lets show ../main/m.ts --all --no-header --no-numbers",
+            ),
+            (
+                "cd ../wt/apps && cat ../../main/m.ts",
+                "cd ../wt/apps && lets show ../../main/m.ts --all --no-header --no-numbers",
+            ),
+            (
+                "cat ../wt/apps/src/f.ts",
+                "lets show ../wt/apps/src/f.ts --all --no-header --no-numbers",
+            ),
+        ] {
+            assert_eq!(
+                classify_command(command, main, None),
+                rewrite_to(replacement),
+                "{command}"
+            );
+        }
         for command in [
-            "cd ../wt && cat ../main/m.ts",
-            "cd ../wt/apps && cat ../../main/m.ts",
             "cd ../wt && sed -i 's/x/z/g' ../main/m.ts",
+            "cd ../wt && cat > ../main/new.ts <<'EOF'\nx\nEOF",
             "cd ../wt/absent && cat f.ts",
-            "cat ../wt/apps/src/f.ts",
             "cat m.ts && cd ../wt && cat apps/src/f.ts",
         ] {
             assert_eq!(
@@ -5333,23 +5886,67 @@ mod tests {
     }
 
     #[test]
+    fn a_read_by_absolute_path_in_another_checkout_is_rewritten_and_one_in_no_checkout_is_not() {
+        let parent = tempfile::Builder::new()
+            .prefix("lets-hook-")
+            .tempdir()
+            .expect("a temp parent of two checkouts");
+        write(&parent, "main/.git/HEAD", "ref: refs/heads/main\n");
+        write(&parent, "wt/.git", "gitdir: ../main/.git/worktrees/wt\n");
+        write(&parent, "wt/apps/src/f.ts", "a\nb\nc\n");
+        let outside = outside_every_checkout();
+        write(&outside, "o.txt", "x\n");
+        write(&parent, "wt/.env", "K=v\n");
+        let tree = tree();
+        let other = parent.path().join("wt/apps/src/f.ts");
+        let other = other.to_str().expect("a utf-8 temp path");
+        let wt = parent.path().join("wt");
+        let wt = wt.to_str().expect("a utf-8 temp path");
+
+        for (command, replacement) in [
+            (
+                format!("cat {other}"),
+                format!("lets show {other} --all --no-header --no-numbers"),
+            ),
+            (
+                format!("sed -n 1,2p {other}"),
+                format!("lets show {other}:1-2 --no-header --no-numbers"),
+            ),
+            (
+                format!("grep -n b {other}"),
+                format!("lets find 'b' {other}"),
+            ),
+            (
+                format!("cat src/a.ts {other}"),
+                format!("lets show src/a.ts {other} --all --no-numbers"),
+            ),
+        ] {
+            assert_eq!(
+                classify_command(&command, cwd(&tree), None),
+                rewrite_to(&replacement),
+                "{command}"
+            );
+        }
+        let no_checkout = outside.path().join("o.txt");
+        for command in [
+            format!("cat {}", no_checkout.display()),
+            format!("cat {wt}/.env"),
+            format!("cat {wt}/.git"),
+            format!("sed -i 's/a/z/g' {other}"),
+            format!("cat > {wt}/new.ts <<'EOF'\nx\nEOF"),
+        ] {
+            assert_eq!(
+                classify_command(&command, cwd(&tree), None),
+                Verdict::Allow,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn a_cd_out_of_the_tree_where_no_ancestor_holds_git_runs_as_typed() {
         let tree = tree();
-        // A running Codex sandbox mounts over `/tmp/.git`; its `/dev` is private to it.
-        let shm = Path::new("/dev/shm");
-        let outside = if shm.is_dir() {
-            TempDir::new_in(shm)
-        } else {
-            TempDir::new()
-        }
-        .expect("a directory outside the tree");
-        assert!(
-            outside
-                .path()
-                .ancestors()
-                .all(|dir| !dir.join(".git").exists()),
-            "the temp root must sit outside every git checkout"
-        );
+        let outside = outside_every_checkout();
         write(&outside, "sub/o.txt", "x\n");
         write(&outside, "top.txt", "x\n");
         write(&outside, ".ssh/known_hosts", "x\n");
@@ -5377,7 +5974,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cd_into_a_checkout_nested_in_the_tree_bounds_reads_by_that_checkout() {
+    fn a_cd_into_a_checkout_nested_in_the_tree_bounds_writes_but_not_reads_by_that_checkout() {
         let tree = tree();
         write(&tree, "vendor/lib/.git", "gitdir: ../../.git/modules/lib\n");
         write(&tree, "vendor/lib/x.ts", "x\n");
@@ -5388,6 +5985,14 @@ mod tests {
         );
         assert_eq!(
             classify_command("cd vendor/lib && cat ../../notes.md", cwd(&tree), None),
+            rewrite_to("cd vendor/lib && lets show ../../notes.md --all --no-header --no-numbers")
+        );
+        assert_eq!(
+            classify_command(
+                "cd vendor/lib && cat > ../../new.md <<'EOF'\nx\nEOF",
+                cwd(&tree),
+                None
+            ),
             Verdict::Allow
         );
     }
@@ -5589,6 +6194,7 @@ mod tests {
             let word = Word {
                 text: pattern.to_owned(),
                 glob: true,
+                typed: None,
             };
             let Some(expanded) = super::expand(&word, root) else {
                 continue;
@@ -5877,5 +6483,354 @@ mod tests {
             rewritten("grep -E -E 'a' src/a.ts"),
             "lets find 'a' src/a.ts --no-numbers"
         );
+    }
+
+    fn at_home(tree: &TempDir, home: &Path, command: &str) -> Verdict {
+        super::classify_at_home(command, cwd(tree), Some(home), None)
+    }
+
+    /// Named with no leading `.`, so an absolute path into it names no dot directory.
+    fn outside_every_checkout() -> TempDir {
+        // A running Codex sandbox mounts over `/tmp/.git`; its `/dev` is private to it.
+        let shm = Path::new("/dev/shm");
+        let within = if shm.is_dir() {
+            shm.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("lets-hook-")
+            .tempdir_in(within)
+            .expect("a directory outside every checkout");
+        assert!(
+            dir.path()
+                .ancestors()
+                .all(|ancestor| !ancestor.join(".git").exists()),
+            "the directory must sit outside every git checkout"
+        );
+        dir
+    }
+
+    #[test]
+    fn a_file_under_a_claude_directory_below_a_work_tree_is_read_and_written_through_lets() {
+        let tree = tree();
+        write(&tree, ".claude/plans/p.md", "# Plan\n");
+        write(&tree, "plugins/x/.claude/work/a.md", "a\n");
+        for (command, replacement) in [
+            (
+                "cat .claude/plans/p.md",
+                "lets show .claude/plans/p.md --all --no-header --no-numbers",
+            ),
+            (
+                "cat plugins/x/.claude/work/a.md",
+                "lets show plugins/x/.claude/work/a.md --all --no-header --no-numbers",
+            ),
+            (
+                "cat src/a.ts && cat .claude/plans/p.md",
+                "lets show src/a.ts .claude/plans/p.md --all --no-numbers",
+            ),
+            (
+                "sed -n 1p .claude/plans/p.md",
+                "lets show .claude/plans/p.md:1 --no-header --no-numbers",
+            ),
+            (
+                "cd .claude && cat plans/p.md",
+                "cd .claude && lets show plans/p.md --all --no-header --no-numbers",
+            ),
+            (
+                "cat > .claude/plans/q.md <<'EOF'\nx\nEOF",
+                "lets write --force .claude/plans/q.md <<'EOF'\nx\nEOF",
+            ),
+        ] {
+            assert_eq!(
+                classify_command(command, cwd(&tree), Some(&sources(&tree))),
+                rewrite_to(replacement),
+                "{command}"
+            );
+            assert_eq!(
+                classify_command(command, cwd(&tree), None),
+                rewrite_to(replacement),
+                "{command} on Codex"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dotfile_secret_other_dot_directory_or_search_of_a_claude_directory_runs_as_typed() {
+        let tree = tree();
+        for file in [
+            ".claude/.credentials.json",
+            ".claude/secrets/k.md",
+            ".claude/plans/p.md",
+            ".claude/x.go",
+            ".claudex/a.md",
+            ".ssh/config",
+            ".git/config",
+        ] {
+            write(&tree, file, "func Run() {\n}\n");
+        }
+        for command in [
+            "cat .claude/.credentials.json",
+            "cat .claude/secrets/k.md",
+            "cat .claudex/a.md",
+            "cat .ssh/config",
+            "cat .git/config",
+            "cat .claude",
+            "grep -rn Run .claude",
+            "grep -rn Run .claude/plans",
+            "rg Run .claude/plans",
+            "cd .claude/plans && grep -rn Run",
+            "cat > .claude/.credentials.json <<'EOF'\nx\nEOF",
+        ] {
+            assert_eq!(
+                classify_command(command, cwd(&tree), Some(&sources(&tree))),
+                Verdict::Allow,
+                "{command}"
+            );
+            assert_eq!(
+                classify_command(command, cwd(&tree), None),
+                Verdict::Allow,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_path_never_turns_a_command_into_a_deny() {
+        let tree = tree();
+        write(&tree, ".claude/plans/p.md", "func Run() {\n}\n");
+        write(&tree, ".claude/x.go", "func Run() {\n}\n");
+        for command in [
+            "sed -i 's/Run/Go/g' .claude/plans/p.md",
+            "sed -n '/^func Run(/,/^}/p' .claude/x.go",
+        ] {
+            assert_eq!(
+                classify_command(command, cwd(&tree), Some(&sources(&tree))),
+                Verdict::Allow,
+                "{command}"
+            );
+            assert_eq!(
+                classify_command(command, cwd(&tree), None),
+                Verdict::Allow,
+                "{command}"
+            );
+        }
+        let reason = blocked_in(
+            cwd(&tree),
+            "cat .claude/plans/p.md && sed -i 's/x/y/g' src/a.ts",
+        );
+        assert!(!reason.contains("lets show .claude"), "{reason}");
+    }
+
+    #[test]
+    fn a_claude_directory_outside_every_work_tree_or_at_home_runs_as_typed() {
+        let loose = outside_every_checkout();
+        write(&loose, ".claude/plans/p.md", "x\n");
+        assert_eq!(
+            classify_command("cat .claude/plans/p.md", cwd(&loose), None),
+            Verdict::Allow
+        );
+
+        let tree = plain_tree();
+        write(&tree, ".claude/settings.json", "{}\n");
+        write(&tree, "home/.claude/settings.json", "{}\n");
+        write(&tree, "home/notes.md", "x\n");
+        let home = tree.path().join("home");
+        for command in [
+            "cat home/.claude/settings.json".to_owned(),
+            format!("cat {}/.claude/settings.json", home.display()),
+        ] {
+            assert_eq!(at_home(&tree, &home, &command), Verdict::Allow, "{command}");
+        }
+        assert_eq!(
+            at_home(&tree, &home, "cat home/notes.md"),
+            rewrite_to("lets show home/notes.md --all --no-header --no-numbers")
+        );
+        assert_eq!(
+            at_home(&tree, tree.path(), "cat .claude/settings.json"),
+            Verdict::Allow,
+            "a home that is itself a work tree"
+        );
+        assert_eq!(
+            at_home(&tree, &home, "cat .claude/settings.json"),
+            rewrite_to("lets show .claude/settings.json --all --no-header --no-numbers"),
+            "the control: the same read with home elsewhere"
+        );
+
+        let linked = super::tests::tree();
+        std::os::unix::fs::symlink(home.join(".claude"), linked.path().join(".claude"))
+            .expect("a symlink");
+        assert_eq!(
+            at_home(&linked, &home, "cat .claude/settings.json"),
+            Verdict::Allow,
+            "a .claude linked to home's"
+        );
+    }
+
+    #[test]
+    fn an_operand_through_a_literal_variable_is_judged_by_its_value_and_kept_as_typed() {
+        for (command, replacement) in [
+            (
+                "W=src; cat $W/a.ts",
+                "W=src; lets show $W/a.ts --all --no-header --no-numbers",
+            ),
+            (
+                "W=src\ncat $W/a.ts",
+                "W=src\nlets show $W/a.ts --all --no-header --no-numbers",
+            ),
+            (
+                "export W='src' && cat \"$W/a.ts\"",
+                "export W='src' && lets show \"$W/a.ts\" --all --no-header --no-numbers",
+            ),
+            (
+                "W=\"src\"; cat ${W}/a.ts \"${W}\"/b.ts",
+                "W=\"src\"; lets show ${W}/a.ts \"${W}\"/b.ts --all --no-numbers",
+            ),
+            (
+                "W=src/n.txt; sed -n 2,3p $W",
+                "W=src/n.txt; lets show $W:2-3 --no-header --no-numbers",
+            ),
+            (
+                "W=src; grep -n n1 $W/n.txt",
+                "W=src; lets find 'n1' $W/n.txt",
+            ),
+            (
+                "W=nope; W=src; cat $W/a.ts",
+                "W=nope; W=src; lets show $W/a.ts --all --no-header --no-numbers",
+            ),
+            (
+                "cd src && W=. && cat $W/a.ts",
+                "cd src && W=. && lets show $W/a.ts --all --no-header --no-numbers",
+            ),
+            (
+                "W=src; ls; cat $W/a.ts",
+                "W=src; ls; lets show $W/a.ts --all --no-header --no-numbers",
+            ),
+        ] {
+            assert_eq!(rewritten(command), replacement, "{command}");
+            assert_eq!(
+                verdict(command),
+                rewrite_to(replacement),
+                "{command} on Codex"
+            );
+        }
+    }
+
+    #[test]
+    fn a_variable_led_by_home_expands_as_bash_expands_it() {
+        let tree = plain_tree();
+        let home = tree.path();
+        for value in [
+            "~/src",
+            "$HOME/src",
+            "${HOME}/src",
+            "\"$HOME/src\"",
+            "~/'src'",
+        ] {
+            let command = format!("W={value}; cat $W/a.ts");
+            assert_eq!(
+                at_home(&tree, home, &command),
+                rewrite_to(&format!(
+                    "W={value}; lets show $W/a.ts --all --no-header --no-numbers"
+                )),
+                "{command}"
+            );
+        }
+        for value in [
+            "'~/src'",
+            "\"~/src\"",
+            "~other/src",
+            "src:~/src",
+            "\\~/src",
+            "src$HOME",
+            "\"src/$HOME\"",
+        ] {
+            let command = format!("W={value}; cat $W/a.ts");
+            assert_eq!(at_home(&tree, home, &command), Verdict::Allow, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_variable_bash_could_expand_otherwise_than_its_literal_runs_as_typed() {
+        let tree = tree();
+        write(&tree, "s rc/a.ts", "x\n");
+        for command in [
+            "W=$(pwd); cat $W/src/a.ts",
+            "W=`pwd`; cat $W/src/a.ts",
+            "W=$PWD; cat $W/src/a.ts",
+            "W=src/$X; cat $W/a.ts",
+            "W=src cat $W/a.ts",
+            "W=src; W=nope cat $W/a.ts",
+            "W=src; W=nope; cat $W/a.ts",
+            "W=src; cat ${W:-x}/a.ts",
+            "W=src; cat ${W%/}/a.ts",
+            "W=src; cat ${W[0]}/a.ts",
+            "W=src; cat ${!W}/a.ts",
+            "W=(src); cat $W/a.ts",
+            "W=src; W+=x; cat $W/a.ts",
+            "W=src; for W in pkg; do :; done; cat $W/a.ts",
+            "W=src; unset W; cat $W/a.ts",
+            "W=src; read -r W < /dev/null; cat $W/a.ts",
+            "W=src; ((W=1)); cat $W/a.ts",
+            "W=src; : ${W:=pkg}; cat $W/a.ts",
+            "W=src; { W=pkg; }; cat $W/a.ts",
+            "W=src & cat $W/a.ts",
+            "false && W=src; cat $W/a.ts",
+            "x && W=src || cat $W/a.ts",
+            "W=src | cat $W/a.ts",
+            "(W=src); cat $W/a.ts",
+            "f() { W=pkg; }; W=src; f; cat $W/a.ts",
+            "W=src; eval :; cat $W/a.ts",
+            "W=src; source /dev/null; cat $W/a.ts",
+            "IFS=/; W=src; cat $W/a.ts",
+            "W='s rc'; cat $W/a.ts",
+            "W='src/*'; cat $W",
+            "W='src/{a,b}.ts'; cat $W",
+            "W=src; cat $W/*.ts",
+            "W=src; cat $W/a.ts | head -5",
+            "W=-n; cat $W src/a.ts",
+            "W=src; cat $UNSET/a.ts",
+            "W=; cat $W/src/a.ts",
+            "W=src; echo $(cat $W/a.ts)",
+            "W=src; (cat $W/a.ts)",
+            "W=src; sed -i 's/x/y/g' $W/a.ts",
+            "W=src; sed -n '/^func Run(/,/^}/p' $W/sym.go",
+        ] {
+            assert_eq!(
+                classify_command(command, cwd(&tree), Some(&sources(&tree))),
+                Verdict::Allow,
+                "{command}"
+            );
+            assert_eq!(
+                classify_command(command, cwd(&tree), None),
+                Verdict::Allow,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_with_a_space_resolves_where_it_is_quoted() {
+        let tree = tree();
+        write(&tree, "s rc/a.ts", "x\n");
+        assert_eq!(
+            classify_command("W='s rc'; cat \"$W/a.ts\"", cwd(&tree), None),
+            rewrite_to("W='s rc'; lets show \"$W/a.ts\" --all --no-header --no-numbers")
+        );
+    }
+
+    #[test]
+    fn a_deny_never_names_a_variable_its_own_call_would_not_set() {
+        for command in [
+            "W=src; cat $W/a.ts && sed -i 's/x/y/g' src/b.ts",
+            "W=src; cat $W/a.ts; sed -i 's/x/y/g' src/b.ts",
+        ] {
+            let reason = blocked(command);
+            assert!(!reason.contains("lets show $W"), "{command}: {reason}");
+            assert!(
+                reason.contains("lets edit src/b.ts --old 'x' --new 'y' --all"),
+                "{command}: {reason}"
+            );
+        }
     }
 }

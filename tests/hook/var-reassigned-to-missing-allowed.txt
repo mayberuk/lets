@@ -1,0 +1,4 @@
+COMMAND
+W=src; W=nope; cat $W/a.ts
+===END===
+VERDICT allow

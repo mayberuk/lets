@@ -1,4 +1,4 @@
 COMMAND
-cat .claude/plans/p.md
+cd /tmp && cat x
 ===END===
 VERDICT allow

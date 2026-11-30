@@ -1,0 +1,4 @@
+COMMAND
+sed -i 's/Ship/Land/g' .claude/plans/p.md
+===END===
+VERDICT allow

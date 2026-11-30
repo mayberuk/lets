@@ -1,0 +1,4 @@
+COMMAND
+H=~; cat $H/.claude/settings.json
+===END===
+VERDICT allow
