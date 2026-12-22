@@ -1,0 +1,8 @@
+COMMAND
+cat a@b.txt
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show a@b.txt --all --no-header --no-numbers
+===END===
+COMPARE read

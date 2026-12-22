@@ -1,11 +1,12 @@
 //! The footer is a contract: a narrowing it does not name did not happen. Its counts live only in
 //! `Response::omitted` and `Response::stats`, so no second count can disagree.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::ser::SerializeStruct as _;
 use serde::{Serialize, Serializer};
@@ -23,7 +24,6 @@ pub enum Format {
 pub struct RenderOptions {
     pub numbers: bool,
     pub quiet: bool,
-    pub cost_first: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,6 +41,12 @@ pub struct Response {
     pub top_files: Vec<CountRow>,
     #[serde(skip_serializing_if = "is_zero")]
     pub top_files_more: usize,
+    /// Text only: `--json` and `--jsonl` carry no header or footer line to drop.
+    #[serde(skip)]
+    pub no_header: bool,
+    /// Text only: `--head` is refused with `--json` and `--jsonl`.
+    #[serde(skip)]
+    pub head: Option<usize>,
 }
 
 impl Response {
@@ -55,6 +61,8 @@ impl Response {
             stats: Stats::new(0, 0),
             top_files: Vec::new(),
             top_files_more: 0,
+            no_header: false,
+            head: None,
         }
     }
 
@@ -62,6 +70,7 @@ impl Response {
     pub fn has_output(&self) -> bool {
         let body = match &self.body {
             Body::Targets(blocks) => !blocks.is_empty(),
+            Body::Outline(blocks) => !blocks.is_empty(),
             Body::Files(paths) => !paths.is_empty(),
             Body::Counts(rows) => !rows.is_empty(),
             Body::Raw { text, .. } => !text.is_empty(),
@@ -77,7 +86,8 @@ impl Response {
 #[serde(rename_all = "snake_case")]
 pub enum Body {
     Targets(Vec<TargetBlock>),
-    Files(Vec<PathBuf>),
+    Outline(Vec<OutlineBlock>),
+    Files(#[serde(serialize_with = "lossy_paths")] Vec<PathBuf>),
     Counts(Vec<CountRow>),
     Raw { field: &'static str, text: String },
     Edit(Vec<EditResult>),
@@ -98,6 +108,7 @@ pub struct UpdateCheck {
 #[derive(Debug, Serialize)]
 pub struct TargetBlock {
     pub target: String,
+    #[serde(serialize_with = "lossy_path")]
     pub path: PathBuf,
     /// `None` for a `find` hit block, whose header is the bare path.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
@@ -113,9 +124,29 @@ pub struct TargetBlock {
     pub crlf: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lossy_lines: Vec<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sha: Option<Sha12>,
+    /// True when the shown range reaches the file's real last line and that line has no `\n`.
+    /// Text only: JSON's `lines` are exact strings, with no synthetic newline to omit.
+    #[serde(skip)]
+    pub no_trailing_newline: bool,
     pub lines: Vec<Line>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OutlineBlock {
+    pub target: String,
+    #[serde(serialize_with = "lossy_path")]
+    pub path: PathBuf,
+    pub entries: Vec<OutlineEntry>,
+    /// Set when the size bound stopped this block short; the footer names how many were left out.
+    pub omitted: bool,
+}
+
+/// `sig` is the definition's first source line, indentation trimmed, cut at the display cap.
+#[derive(Debug, Serialize)]
+pub struct OutlineEntry {
+    pub sig: String,
+    pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -181,7 +212,18 @@ fn is_zero(n: &usize) -> bool {
 #[derive(Debug, Serialize)]
 pub struct CountRow {
     pub count: usize,
+    #[serde(serialize_with = "lossy_path")]
     pub path: PathBuf,
+}
+
+/// `serde_json` refuses a non-UTF-8 `PathBuf`, so JSON carries the lossy name the text shows.
+/// A path `find` walked to can be any bytes; one from an argument was already UTF-8.
+fn lossy_path<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&path.display())
+}
+
+fn lossy_paths<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(paths.iter().map(|path| path.display().to_string()))
 }
 
 #[derive(Debug, Serialize)]
@@ -341,11 +383,11 @@ pub enum WriteOutcome {
     Exists,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Line {
     pub number: usize,
     pub marker: Marker,
-    pub text: String,
+    pub text: Cow<'static, str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -450,10 +492,11 @@ impl Serialize for Stats {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Omission {
     Window {
+        target: String,
         shown: (usize, usize),
         total: usize,
     },
@@ -471,10 +514,20 @@ pub enum Omission {
     TopFiles {
         shown: usize,
     },
+    /// Over the hit cap, the busiest file's first hits are printed, so the bare total is not all
+    /// a caller sees.
+    BusiestFile {
+        shown: usize,
+        hits: usize,
+    },
+    Expanded(ExpandedHits),
+    /// The counts are files a filter rejected directly. A rejected directory is named instead,
+    /// never entered, so the files under it are counted nowhere.
     Ignored {
         gitignore: usize,
         hidden: usize,
         other: usize,
+        dirs: IgnoredDirs,
     },
     CheckSkipped {
         reason: String,
@@ -487,8 +540,11 @@ pub enum Omission {
         path: PathBuf,
     },
     Normalized,
+    /// `path` is `None` for a single-file result, where the row above already carries it.
     RegionGap {
         not_shown: Vec<(usize, usize)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
     },
     PartialBatch {
         written: Vec<PathBuf>,
@@ -505,6 +561,12 @@ pub enum Omission {
         limit: usize,
         lines: usize,
     },
+    /// `--outline`'s size bound stopped short of the file's own definitions, whole entries at a
+    /// time, so the count is definitions left out, not lines.
+    OutlineTrimmed {
+        limit: usize,
+        definitions: usize,
+    },
     Skipped {
         binary: usize,
         too_large: usize,
@@ -514,6 +576,7 @@ pub enum Omission {
         lines: usize,
     },
     Unreadable {
+        #[serde(serialize_with = "lossy_path")]
         path: PathBuf,
     },
     CrlfMatched,
@@ -529,12 +592,122 @@ pub enum Omission {
         pattern: String,
         read_as: String,
     },
+    /// Smart case folded the search; these hits have no case-sensitive match of the pattern.
+    CaseFolded {
+        hits: usize,
+    },
+    /// `-s`/`--case-sensitive` found nothing, but a case-insensitive re-walk of the same search
+    /// would have; unlike `CaseFolded`, `-s` was asked for on purpose, so no "(-s for exact case)"
+    /// suffix — that advice would point back at the flag the reader already gave.
+    CaseInsensitiveOnly {
+        hits: usize,
+    },
+}
+
+/// `find` hits printed with their enclosing symbol or `around` lines either side. `unparsed` of
+/// the `windows` lie in a file over `parse_max_kib`, which is never parsed for its symbols.
+/// `unexpanded` hits stayed bare once the expanded lines reached `line_cap`, and `over_limit`
+/// ones because their context would have pushed a hit line out of `limit`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpandedHits {
+    pub symbols: usize,
+    pub windows: usize,
+    pub around: usize,
+    pub unparsed: usize,
+    pub parse_max_kib: usize,
+    pub unexpanded: usize,
+    pub line_cap: usize,
+    pub over_limit: usize,
+    pub limit: ByteLimit,
+}
+
+/// What bounds a `find` answer: `--budget`, else `--max-bytes`.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByteLimit {
+    Budget(usize),
+    MaxBytes(usize),
+}
+
+impl fmt::Display for ByteLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ByteLimit::Budget(budget) => write!(f, "budget {budget}"),
+            ByteLimit::MaxBytes(bytes) => write!(f, "max-bytes {bytes}"),
+        }
+    }
+}
+
+/// A zero part is left out, as in `write_parts`.
+impl fmt::Display for ExpandedHits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let windows = match self.unparsed {
+            0 => format!("to \u{b1}{} lines", self.around),
+            unparsed => format!(
+                "to \u{b1}{} lines ({unparsed} not parsed: file over {} KiB)",
+                self.around, self.parse_max_kib
+            ),
+        };
+        let parts = [
+            (self.symbols, true, "to enclosing symbols".to_owned()),
+            (self.windows, true, windows),
+            (
+                self.unexpanded,
+                false,
+                format!("not expanded ({}-line cap)", self.line_cap),
+            ),
+            (
+                self.over_limit,
+                false,
+                format!("not expanded ({})", self.limit),
+            ),
+        ];
+        let mut open = false;
+        for (n, expanded, what) in parts {
+            if n == 0 {
+                continue;
+            }
+            if open {
+                f.write_str(" \u{b7} ")?;
+            } else if expanded {
+                f.write_str("expanded ")?;
+            }
+            write!(f, "{n} hit{} {what}", plural_suffix(n))?;
+            open = true;
+        }
+        Ok(())
+    }
+}
+
+/// Per source, because the source is what says whether `--no-ignore` or `--hidden` brings a
+/// directory back. A name is a lossy string, as a failed target's is: `serde_json` refuses a
+/// non-UTF-8 `PathBuf`.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct IgnoredDirs {
+    pub gitignore: NamedDirs,
+    pub hidden: NamedDirs,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct NamedDirs {
+    pub named: Vec<String>,
+    pub more: usize,
 }
 
 impl fmt::Display for Omission {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per omission keeps every footer phrase in one place"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Omission::Window { shown, total } => write!(f, ":{}-{total} not shown", shown.1 + 1),
+            Omission::Window {
+                target,
+                shown,
+                total,
+            } => {
+                write!(f, "{target}:{}-{total} not shown", shown.1 + 1)
+            },
             Omission::Budget {
                 budget,
                 trimmed_target,
@@ -553,25 +726,40 @@ impl fmt::Display for Omission {
             Omission::TopFiles { shown } => {
                 write!(f, "top {shown} file{} shown", plural_suffix(*shown))
             },
+            Omission::BusiestFile { shown, hits } => {
+                let s = plural_suffix(*hits);
+                write!(
+                    f,
+                    "first {shown} of {hits} hit{s} in the busiest file shown"
+                )
+            },
+            Omission::Expanded(expanded) => expanded.fmt(f),
             Omission::Ignored {
                 gitignore,
                 hidden,
                 other,
-            } => write_parts(f, "ignored", [
-                ("gitignore", *gitignore),
-                ("hidden", *hidden),
-                ("other", *other),
-            ]),
+                dirs,
+            } => {
+                let files = [
+                    ("gitignore", *gitignore),
+                    ("hidden", *hidden),
+                    ("other", *other),
+                ];
+                write_ignored(f, files, dirs)
+            },
             Omission::CheckSkipped { reason } => write!(f, "check: skipped ({reason})"),
             Omission::CheckInconclusive { layer, reason } => {
                 write!(f, "check: {layer} inconclusive ({reason})")
             },
             Omission::XattrsDropped { .. } => f.write_str("xattrs dropped"),
             Omission::Normalized => f.write_str("normalized"),
-            Omission::RegionGap { not_shown } => {
+            Omission::RegionGap { not_shown, path } => {
                 for (i, (from, to)) in not_shown.iter().enumerate() {
                     if i > 0 {
                         f.write_str(" \u{b7} ")?;
+                    }
+                    if let Some(path) = path {
+                        write!(f, "{}", path.display())?;
                     }
                     write!(f, ":{from}-{to} not shown")?;
                 }
@@ -599,6 +787,11 @@ impl fmt::Display for Omission {
                 "output over --max-bytes {limit}: {lines} line{} not shown",
                 plural_suffix(*lines)
             ),
+            Omission::OutlineTrimmed { limit, definitions } => write!(
+                f,
+                "output over --max-bytes {limit}: {definitions} definition{} not shown",
+                plural_suffix(*definitions)
+            ),
             Omission::Skipped {
                 binary,
                 too_large,
@@ -625,8 +818,71 @@ impl fmt::Display for Omission {
                 f,
                 "\u{ab}{pattern}\u{bb} had no hits, read grep-style as \u{ab}{read_as}\u{bb}"
             ),
+            Omission::CaseFolded { hits } => {
+                let matches = if *hits == 1 { "matches" } else { "match" };
+                write!(
+                    f,
+                    "{hits} hit{} {matches} only ignoring case (-s for exact case)",
+                    plural_suffix(*hits)
+                )
+            },
+            Omission::CaseInsensitiveOnly { hits } => {
+                let matches = if *hits == 1 { "matches" } else { "match" };
+                write!(
+                    f,
+                    "{hits} hit{} {matches} only ignoring case",
+                    plural_suffix(*hits)
+                )
+            },
         }
     }
+}
+
+/// A file count of zero is left out, as a zero part is, and so is a source that pruned nothing.
+fn write_ignored(
+    f: &mut fmt::Formatter<'_>,
+    files: [(&str, usize); 3],
+    dirs: &IgnoredDirs,
+) -> fmt::Result {
+    let counted = files.iter().any(|(_, n)| *n > 0);
+    if counted {
+        write_parts(f, "ignored", files)?;
+    }
+    let sources = [("gitignore", &dirs.gitignore), ("hidden", &dirs.hidden)];
+    let mut open = false;
+    for (source, list) in sources {
+        if list.named.is_empty() && list.more == 0 {
+            continue;
+        }
+        f.write_str(match (open, counted) {
+            (true, _) => " \u{b7} ",
+            (false, true) => " \u{b7} ignored dirs (",
+            (false, false) => "ignored dirs (",
+        })?;
+        open = true;
+        f.write_str(source)?;
+        for (i, dir) in list.named.iter().enumerate() {
+            f.write_str(if i == 0 { " " } else { ", " })?;
+            write_escaped(f, dir)?;
+            f.write_str("/")?;
+        }
+        if list.more > 0 {
+            write!(f, " (+{} more)", list.more)?;
+        }
+    }
+    if open { f.write_str(")") } else { Ok(()) }
+}
+
+/// A directory name can hold a newline, which would end the one-line footer early.
+fn write_escaped(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
+    for c in name.chars() {
+        if c.is_control() {
+            write!(f, "{}", c.escape_debug())?;
+        } else {
+            f.write_char(c)?;
+        }
+    }
+    Ok(())
 }
 
 /// A zero part is left out: naming a source that removed nothing reads as a narrowing.
@@ -690,29 +946,38 @@ fn error_text(message: &str, slug: &str) -> String {
 fn render_text(resp: &Response, opts: RenderOptions) -> String {
     let mut out = String::with_capacity(capacity_hint(resp));
     let width = number_width(resp);
-    let cost = resp.stats.tokens_est().map(cost_segment);
+    let mut footer = None;
     match &resp.body {
         Body::Raw { text, .. } => out.push_str(text),
         Body::Targets(blocks) => {
-            // `show --all` ignores the budget, so the bill comes before the body.
-            if opts.cost_first
-                && let Some(cost) = &cost
-            {
-                writeln!(out, "── {cost}").unwrap();
-            }
+            let mut header_notes: Vec<String> = Vec::new();
             for block in blocks {
-                push_target_header(&mut out, block);
-                push_lines(&mut out, &block.lines, width, opts);
+                if !resp.no_header {
+                    push_target_header(&mut out, block);
+                } else if let Some(note) = header_note(block) {
+                    header_notes.push(note);
+                }
+                let no_final_newline = resp.no_header && !opts.numbers && block.no_trailing_newline;
+                push_lines_faithful(&mut out, &block.lines, width, opts, no_final_newline);
             }
             if !opts.quiet {
                 push_top_files(&mut out, &resp.top_files, resp.top_files_more);
             }
-            push_footer(
-                &mut out,
-                &[&resp.footer.summary],
-                &resp.omitted,
-                cost.as_deref(),
-            );
+            let mut leads: Vec<&str> = Vec::with_capacity(1 + header_notes.len());
+            leads.push(summary_lead(resp));
+            leads.extend(header_notes.iter().map(String::as_str));
+            footer = push_footer(&mut out, &leads, &resp.omitted);
+        },
+        Body::Outline(blocks) => {
+            for block in blocks {
+                if !resp.no_header {
+                    writeln!(out, "── {}", block.target).unwrap();
+                }
+                if !opts.quiet {
+                    push_outline(&mut out, &block.entries);
+                }
+            }
+            footer = push_footer(&mut out, &[summary_lead(resp)], &resp.omitted);
         },
         Body::Files(paths) => {
             if !opts.quiet {
@@ -720,31 +985,51 @@ fn render_text(resp: &Response, opts: RenderOptions) -> String {
                     writeln!(out, "{}", path.display()).unwrap();
                 }
             }
-            push_footer(
-                &mut out,
-                &[&resp.footer.summary],
-                &resp.omitted,
-                cost.as_deref(),
-            );
+            footer = push_footer(&mut out, &[&resp.footer.summary], &resp.omitted);
         },
         Body::Counts(rows) => {
-            push_footer(
-                &mut out,
-                &[&resp.footer.summary],
-                &resp.omitted,
-                cost.as_deref(),
-            );
+            footer = push_footer(&mut out, &[&resp.footer.summary], &resp.omitted);
             push_count_rows(&mut out, rows, opts);
         },
         Body::Edit(results) => {
-            push_edit(&mut out, resp, results, width, opts, cost.as_deref());
+            push_edit(&mut out, resp, results, width, opts);
         },
         Body::Write(result) => push_write(&mut out, result, &resp.omitted),
         Body::Transform(results) => {
-            push_transform(&mut out, resp, results, width, opts, cost.as_deref());
+            push_transform(&mut out, resp, results, width, opts);
         },
         Body::Stats(report) => push_stats(&mut out, report),
         Body::Update(check) => push_update(&mut out, check),
+    }
+    if let Some(head) = resp.head {
+        let mut lines = 0;
+        let mut cut = out.len();
+        for (index, byte) in out.bytes().enumerate() {
+            if byte == b'\n' {
+                lines += 1;
+                if lines == head {
+                    cut = index + 1;
+                }
+            }
+        }
+        lines += usize::from(!out.is_empty() && !out.ends_with('\n'));
+        if lines > head {
+            if let Some(range) = footer.filter(|range| range.start >= cut) {
+                let footer_len = range.len();
+                out.replace_range(cut..range.start, "");
+                out.truncate(cut + footer_len);
+                out.push_str(" · ");
+            } else {
+                out.truncate(cut);
+                out.push_str("── ");
+            }
+            writeln!(
+                out,
+                "output lines {}-{lines} not shown (--head {head})",
+                head + 1
+            )
+            .unwrap();
+        }
     }
     out
 }
@@ -771,54 +1056,145 @@ fn push_target_header(out: &mut String, block: &TargetBlock) {
     if !block.lossy_lines.is_empty() {
         push_lossy_lines(out, &block.lossy_lines);
     }
-    if let Some(sha) = &block.sha {
-        write!(out, " · sha:{}", sha.as_str()).unwrap();
-    }
     out.push('\n');
+}
+
+/// `--no-header` drops the summary too, so a read that left nothing out ends with no footer line.
+fn summary_lead(resp: &Response) -> &str {
+    if resp.no_header {
+        ""
+    } else {
+        &resp.footer.summary
+    }
+}
+
+fn push_outline(out: &mut String, entries: &[OutlineEntry]) {
+    for entry in entries {
+        push_padded(out, entry.line, 0);
+        if entry.end_line != entry.line {
+            out.push('-');
+            push_padded(out, entry.end_line, 0);
+        }
+        out.push('\t');
+        out.push_str(&entry.sig);
+        out.push('\n');
+    }
 }
 
 /// Enough to go and look; a mostly Latin-1 file would otherwise list every line.
 const LOSSY_LINES_LISTED: usize = 5;
 
 fn push_lossy_lines(out: &mut String, lines: &[usize]) {
-    out.push_str(if lines.len() == 1 {
-        " · non-UTF-8 line "
+    out.push_str(" · ");
+    out.push_str(&lossy_lines_text(lines));
+}
+
+fn lossy_lines_text(lines: &[usize]) -> String {
+    let mut text = String::new();
+    text.push_str(if lines.len() == 1 {
+        "non-UTF-8 line "
     } else {
-        " · non-UTF-8 lines "
+        "non-UTF-8 lines "
     });
     for (i, line) in lines.iter().take(LOSSY_LINES_LISTED).enumerate() {
         if i > 0 {
-            out.push_str(", ");
+            text.push_str(", ");
         }
-        write!(out, "{line}").unwrap();
+        write!(text, "{line}").unwrap();
     }
     if let Some(more) = lines
         .len()
         .checked_sub(LOSSY_LINES_LISTED)
         .filter(|n| *n > 0)
     {
-        write!(out, " (+{more} more)").unwrap();
+        write!(text, " (+{more} more)").unwrap();
+    }
+    text
+}
+
+/// `--no-header` prints no header line, so anything only the header would have named — CRLF
+/// stripping, lossy decoding, a guessed symbol span — would otherwise vanish with no trace.
+fn header_note(block: &TargetBlock) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if block.crlf {
+        parts.push("crlf".to_owned());
+    }
+    if !block.lossy_lines.is_empty() {
+        parts.push(lossy_lines_text(&block.lossy_lines));
+    }
+    if let Some(resolver) = &block.resolver {
+        parts.push(format!("via {resolver}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{}: {}", block.target, parts.join(" \u{b7} ")))
     }
 }
 
 // A tab, not spaces: in a trial a model read a two-space gutter as indentation and copied it into
 // `--old`. A tab also matches `cat -n`'s number-then-tab shape.
 fn push_lines(out: &mut String, lines: &[Line], width: usize, opts: RenderOptions) {
+    push_lines_faithful(out, lines, width, opts, false);
+}
+
+/// `no_final_newline`: the block's real last line has none in the source, and `--no-header
+/// --no-numbers` renders raw bytes, so `sed -n` and this must agree on not adding one.
+fn push_lines_faithful(
+    out: &mut String,
+    lines: &[Line],
+    width: usize,
+    opts: RenderOptions,
+    no_final_newline: bool,
+) {
     if opts.quiet {
         return;
     }
-    for line in lines {
+    // Without a number gutter, a jump between two context groups is otherwise invisible.
+    let mut previous_number: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
         let (marker, text) = (line.marker.glyph(), &line.text);
         if !opts.numbers {
+            if line.marker == Marker::Gap {
+                previous_number = None;
+            } else {
+                if previous_number.is_some_and(|previous| line.number > previous + 1) {
+                    out.push_str("--\n");
+                }
+                previous_number = Some(line.number);
+            }
             out.push_str(text);
         } else if line.marker == Marker::Gap {
             write!(out, "{:>width$}{marker}\t{text}", "").unwrap();
         } else {
-            let number = line.number;
-            write!(out, "{number:>width$}{marker}\t{text}").unwrap();
+            push_padded(out, line.number, width);
+            out.push(marker);
+            out.push('\t');
+            out.push_str(text);
         }
-        out.push('\n');
+        if !no_final_newline || i + 1 < lines.len() {
+            out.push('\n');
+        }
     }
+}
+
+fn push_padded(out: &mut String, n: usize, width: usize) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = n;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + u8::try_from(rest % 10).expect("a decimal digit");
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let len = digits.len() - at;
+    for _ in len..width {
+        out.push(' ');
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
 }
 
 fn push_count_rows(out: &mut String, rows: &[CountRow], opts: RenderOptions) {
@@ -847,15 +1223,26 @@ fn push_top_files(out: &mut String, rows: &[CountRow], more: usize) {
     }
 }
 
+/// `edit.rs::match_kind` is `""` for an insertion (no matching concept) or `"exact"` for a
+/// literal, unfolded replace — the two values with nothing a full echo would add. Any other value
+/// (a `normalized (...)` fold, or an `--expect`/`--if` confirmation note) is worth keeping visible,
+/// so it still gets the full echo. A guessed plaintext span (`resolver` set) also keeps the full
+/// echo: an exact match at a span the tool is unsure of is not "nothing else to confirm".
+fn all_clean(results: &[EditResult]) -> bool {
+    results.iter().all(|r| {
+        matches!(r.match_kind.as_str(), "" | "exact") && !r.reverted && r.resolver.is_none()
+    })
+}
+
 fn push_edit(
     out: &mut String,
     resp: &Response,
     results: &[EditResult],
     width: usize,
     opts: RenderOptions,
-    cost: Option<&str>,
 ) {
-    if !opts.quiet {
+    let terse = !opts.quiet && all_clean(results);
+    if !opts.quiet && !terse {
         for result in results {
             push_edit_header(out, result);
             if let Some(region) = &result.region {
@@ -863,8 +1250,26 @@ fn push_edit(
             }
         }
     }
+    // A `RegionGap` names a hole in the per-result echo; the terse footer omits that echo
+    // entirely, so an unrendered echo has no gap left to annotate.
+    let omitted: Cow<[Omission]> = if terse {
+        Cow::Owned(
+            resp.omitted
+                .iter()
+                .filter(|o| !matches!(o, Omission::RegionGap { .. }))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(&resp.omitted)
+    };
     // A batch has no single check to report; the verb composes the aggregate into the summary.
     if let [only] = results {
+        let lead = if terse {
+            edit_lead(only)
+        } else {
+            String::new()
+        };
         let check = only.check.as_ref().map(check_line).unwrap_or_default();
         // After a revert, the same hash twice would read as a change that did not happen.
         let sha = if only.sha.before == only.sha.after {
@@ -877,9 +1282,9 @@ fn push_edit(
             )
         };
         let unchanged = if only.reverted { "file unchanged" } else { "" };
-        push_footer(out, &[&check, unchanged, &sha], &resp.omitted, cost);
+        let _ = push_footer(out, &[&lead, &check, unchanged, &sha], &omitted);
     } else {
-        push_footer(out, &[&resp.footer.summary], &resp.omitted, cost);
+        let _ = push_footer(out, &[&resp.footer.summary], &omitted);
     }
 }
 
@@ -892,23 +1297,30 @@ fn check_line(check: &CheckResult) -> String {
     }
 }
 
-/// `edit` sizes its cost estimate with this, so the estimate and the header cannot disagree.
-pub fn push_edit_header(out: &mut String, result: &EditResult) {
-    write!(out, "── {}", result.path.display()).unwrap();
+/// The path and its replacement/insertion phrase, shared by the full header and the terse footer
+/// lead — the two places `edit` names what it did to a file.
+fn edit_lead(result: &EditResult) -> String {
+    let mut lead = result.path.display().to_string();
     match &result.kind {
         EditKind::Replaced { count } => {
-            write!(out, " · {count} replacement{}", plural_suffix(*count)).unwrap();
-            push_line_runs(out, &result.lines);
+            write!(lead, " · {count} replacement{}", plural_suffix(*count)).unwrap();
+            push_line_runs(&mut lead, &result.lines);
         },
         EditKind::Inserted { lines, anchor } => {
             write!(
-                out,
+                lead,
                 " · inserted {lines} line{} {anchor}",
                 plural_suffix(*lines)
             )
             .unwrap();
         },
     }
+    lead
+}
+
+/// `edit` sizes its cost estimate with this, so the estimate and the header cannot disagree.
+pub fn push_edit_header(out: &mut String, result: &EditResult) {
+    write!(out, "── {}", edit_lead(result)).unwrap();
     if !result.match_kind.is_empty() {
         write!(out, " · {}", result.match_kind).unwrap();
     }
@@ -974,7 +1386,6 @@ fn push_transform(
     results: &[TransformResult],
     width: usize,
     opts: RenderOptions,
-    cost: Option<&str>,
 ) {
     if !opts.quiet {
         for result in results {
@@ -992,14 +1403,9 @@ fn push_transform(
             only.sha.before.as_str(),
             only.sha.after.as_str()
         );
-        push_footer(
-            out,
-            &[&resp.footer.summary, &check, &sha],
-            &resp.omitted,
-            cost,
-        );
+        let _ = push_footer(out, &[&resp.footer.summary, &check, &sha], &resp.omitted);
     } else {
-        push_footer(out, &[&resp.footer.summary], &resp.omitted, cost);
+        let _ = push_footer(out, &[&resp.footer.summary], &resp.omitted);
     }
 }
 
@@ -1068,7 +1474,7 @@ fn push_write(out: &mut String, result: &WriteResult, omitted: &[Omission]) {
             if let Some(check) = &result.check {
                 writeln!(out, "── {}", check_line(check)).unwrap();
             }
-            push_footer(out, &[], omitted, None);
+            let _ = push_footer(out, &[], omitted);
         },
     }
 }
@@ -1126,11 +1532,16 @@ fn push_stats(out: &mut String, report: &StatsReport) {
     }
 }
 
-fn push_footer(out: &mut String, lead: &[&str], omitted: &[Omission], cost: Option<&str>) {
+fn push_footer(
+    out: &mut String,
+    lead: &[&str],
+    omitted: &[Omission],
+) -> Option<std::ops::Range<usize>> {
     let lead = lead.iter().filter(|s| !s.is_empty());
-    if lead.clone().count() == 0 && omitted.is_empty() && cost.is_none() {
-        return;
+    if lead.clone().count() == 0 && omitted.is_empty() {
+        return None;
     }
+    let start = out.len();
     out.push_str("── ");
     let mut first = true;
     for segment in lead {
@@ -1141,11 +1552,9 @@ fn push_footer(out: &mut String, lead: &[&str], omitted: &[Omission], cost: Opti
         push_segment(out, &mut first);
         write!(out, "{omission}").unwrap();
     }
-    if let Some(cost) = cost {
-        push_segment(out, &mut first);
-        out.push_str(cost);
-    }
+    let end = out.len();
     out.push('\n');
+    Some(start..end)
 }
 
 fn push_segment(out: &mut String, first: &mut bool) {
@@ -1154,15 +1563,6 @@ fn push_segment(out: &mut String, first: &mut bool) {
     } else {
         out.push_str(" · ");
     }
-}
-
-/// Under 100 tokens a tenth-of-a-thousand reading rounds to `0.0k`, which states nothing.
-fn cost_segment(tokens: usize) -> String {
-    if tokens < 100 {
-        return format!("~{tokens} tokens");
-    }
-    let tenths = (tokens + 50) / 100;
-    format!("~{}.{}k tokens", tenths / 10, tenths % 10)
 }
 
 pub fn plural_suffix(n: usize) -> &'static str {
@@ -1187,7 +1587,8 @@ fn number_width(resp: &Response) -> usize {
             .flat_map(|r| r.region.iter().flat_map(|g| g.lines.iter()))
             .map(|l| l.number)
             .max(),
-        Body::Files(_)
+        Body::Outline(_)
+        | Body::Files(_)
         | Body::Counts(_)
         | Body::Raw { .. }
         | Body::Write(_)
@@ -1209,6 +1610,7 @@ fn digits(n: usize) -> usize {
 fn capacity_hint(resp: &Response) -> usize {
     let lines = match &resp.body {
         Body::Targets(blocks) => blocks.iter().map(|b| b.lines.len()).sum::<usize>(),
+        Body::Outline(blocks) => blocks.iter().map(|b| b.entries.len() + 1).sum(),
         Body::Edit(results) => results
             .iter()
             .map(|r| r.region.as_ref().map_or(0, |g| g.lines.len()))
@@ -1229,7 +1631,9 @@ fn capacity_hint(resp: &Response) -> usize {
 
 fn render_json(resp: &Response) -> String {
     let body = match &resp.body {
-        Body::Targets(_) | Body::Files(_) | Body::Counts(_) => serde_json::to_string(resp),
+        Body::Targets(_) | Body::Outline(_) | Body::Files(_) | Body::Counts(_) => {
+            serde_json::to_string(resp)
+        },
         Body::Raw { field, text } => serde_json::to_string(&BTreeMap::from([(*field, text)])),
         Body::Edit(results) => match results.as_slice() {
             [only] => json_with_tail(only, resp),
@@ -1282,9 +1686,14 @@ fn render_jsonl(resp: &Response) -> String {
                 push_json_line(&mut out, block);
             }
         },
+        Body::Outline(blocks) => {
+            for block in blocks {
+                push_json_line(&mut out, block);
+            }
+        },
         Body::Files(paths) => {
             for path in paths {
-                push_json_line(&mut out, path);
+                push_json_line(&mut out, &path.display().to_string());
             }
         },
         Body::Counts(rows) => {
@@ -1367,7 +1776,6 @@ mod tests {
         RenderOptions {
             numbers: true,
             quiet: false,
-            cost_first: false,
         }
     }
 
@@ -1375,7 +1783,6 @@ mod tests {
         RenderOptions {
             numbers: true,
             quiet: true,
-            cost_first: false,
         }
     }
 
@@ -1387,7 +1794,7 @@ mod tests {
         Line {
             number,
             marker,
-            text: text.to_owned(),
+            text: text.to_owned().into(),
         }
     }
 
@@ -1407,7 +1814,7 @@ mod tests {
             resolver: None,
             crlf: false,
             lossy_lines: Vec::new(),
-            sha: None,
+            no_trailing_newline: false,
             lines: Vec::new(),
         }
     }
@@ -1423,7 +1830,81 @@ mod tests {
             stats: Stats::new(0, bytes),
             top_files: Vec::new(),
             top_files_more: 0,
+            no_header: false,
+            head: None,
         }
+    }
+
+    #[test]
+    fn head_counts_an_unterminated_final_line_and_leaves_a_short_read_identical() {
+        for text in ["a\nb\nc", "a\nb\nc\n"] {
+            let mut resp = response(
+                "show",
+                Body::Raw {
+                    field: "text",
+                    text: text.to_owned(),
+                },
+                0,
+            );
+            for head in [3, 4, usize::MAX] {
+                resp.head = Some(head);
+                assert_eq!(render_text(&resp, opts()), text);
+            }
+            resp.head = Some(2);
+            assert_eq!(
+                render_text(&resp, opts()),
+                "a\nb\n── output lines 3-3 not shown (--head 2)\n"
+            );
+        }
+    }
+
+    #[test]
+    fn head_preserves_the_removed_footer_and_does_not_mistake_a_header_for_it() {
+        let mut a = bare_block("a");
+        a.lines = vec![line(1, Marker::None, "one")];
+        let mut b = bare_block("b");
+        b.lines = vec![line(1, Marker::None, "two"), line(2, Marker::None, "three")];
+        let mut resp = targets(vec![a, b], 0);
+        resp.footer.summary = "showed 2 targets · 3 lines".to_owned();
+        resp.omitted.push(Omission::Window {
+            target: "b".to_owned(),
+            shown: (1, 3),
+            total: 5,
+        });
+        resp.head = Some(2);
+        assert_eq!(
+            render_text(&resp, opts()),
+            "── a\n1 \tone\n── showed 2 targets · 3 lines · b:4-5 not shown · output lines 3-6 not shown (--head 2)\n"
+        );
+        resp.head = Some(5);
+        assert_eq!(
+            render_text(&resp, opts()),
+            "── a\n1 \tone\n── b\n1 \ttwo\n2 \tthree\n── showed 2 targets · 3 lines · b:4-5 not shown · output lines 6-6 not shown (--head 5)\n"
+        );
+    }
+
+    #[test]
+    fn head_keeps_a_count_footer_once_and_appends_only_the_cut() {
+        let mut resp = response(
+            "find",
+            Body::Counts(vec![
+                CountRow {
+                    path: PathBuf::from("a"),
+                    count: 2,
+                },
+                CountRow {
+                    path: PathBuf::from("b"),
+                    count: 1,
+                },
+            ]),
+            0,
+        );
+        resp.footer.summary = "3 hits in 2 files".to_owned();
+        resp.head = Some(2);
+        assert_eq!(
+            render_text(&resp, opts()),
+            "── 3 hits in 2 files\n2  a\n── output lines 3-3 not shown (--head 2)\n"
+        );
     }
 
     fn targets(blocks: Vec<TargetBlock>, bytes: usize) -> Response {
@@ -1447,15 +1928,14 @@ mod tests {
     }
 
     #[test]
-    fn whole_file_header_names_range_total_and_sha() {
+    fn whole_file_header_names_range_and_total() {
         let mut b = block("plugins/example/hooks/hooks.json", 1, 64, 64);
-        b.sha = Some(sha("3e9a3e9a3e9a"));
         b.lines = vec![line(1, Marker::None, "{")];
         let out = render(&targets(vec![b], 0), Format::Text, &opts());
 
         assert_eq!(
             first_line(&out),
-            "── plugins/example/hooks/hooks.json  (1-64 of 64) · sha:3e9a3e9a3e9a"
+            "── plugins/example/hooks/hooks.json  (1-64 of 64)"
         );
     }
 
@@ -1464,12 +1944,11 @@ mod tests {
         let mut b = block("agents/mine-refuter.md", 1, 200, 243);
         b.window = Some(200);
         b.not_shown = Some((201, 243));
-        b.sha = Some(sha("9c029c029c02"));
         let out = render(&targets(vec![b], 0), Format::Text, &opts());
 
         assert_eq!(
             first_line(&out),
-            "── agents/mine-refuter.md  (1-200 of 243 · window 200 · :201-243 not shown) · sha:9c029c029c02"
+            "── agents/mine-refuter.md  (1-200 of 243 · window 200 · :201-243 not shown)"
         );
     }
 
@@ -1477,21 +1956,205 @@ mod tests {
     fn symbol_header_names_the_resolver() {
         let mut tree_sitter = block("src/store/usage.ts#usage", 38, 61, 212);
         tree_sitter.resolver = Some(Resolver::TreeSitter);
-        tree_sitter.sha = Some(sha("e77be77be77b"));
         let out = render(&targets(vec![tree_sitter], 0), Format::Text, &opts());
         assert_eq!(
             first_line(&out),
-            "── src/store/usage.ts#usage  (38-61 of 212 · via tree-sitter) · sha:e77be77be77b"
+            "── src/store/usage.ts#usage  (38-61 of 212 · via tree-sitter)"
         );
 
         let mut heuristic = block("census.md#'Bottom line'", 39, 60, 353);
         heuristic.resolver = Some(Resolver::Heuristic("heading"));
-        heuristic.sha = Some(sha("a1c4a1c4a1c4"));
         let out = render(&targets(vec![heuristic], 0), Format::Text, &opts());
         assert_eq!(
             first_line(&out),
-            "── census.md#'Bottom line'  (39-60 of 353 · via heuristic (heading)) · sha:a1c4a1c4a1c4"
+            "── census.md#'Bottom line'  (39-60 of 353 · via heuristic (heading))"
         );
+    }
+
+    #[test]
+    fn no_header_drops_every_header_and_the_summary_of_a_complete_read() {
+        let mut first = block("a.ts", 1, 2, 2);
+        first.lines = vec![line(1, Marker::None, "one"), line(2, Marker::None, "two")];
+        let mut second = block("b.ts", 1, 1, 1);
+        second.lines = vec![line(1, Marker::None, "three")];
+        let mut resp = targets(vec![first, second], 0);
+        resp.footer.summary = "showed 2 targets · 3 lines".to_owned();
+        resp.no_header = true;
+
+        let out = render(&resp, Format::Text, &RenderOptions {
+            numbers: false,
+            quiet: false,
+        });
+
+        assert_eq!(out, "one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn no_header_still_names_an_omission_in_the_footer() {
+        let mut b = block("big.md", 1, 2, 243);
+        b.window = Some(2);
+        b.not_shown = Some((3, 243));
+        b.lines = vec![line(1, Marker::None, "one"), line(2, Marker::None, "two")];
+        let mut resp = targets(vec![b], 0);
+        resp.footer.summary = "showed 1 target · 2 lines".to_owned();
+        resp.omitted = vec![Omission::Window {
+            target: "big.md".to_owned(),
+            shown: (1, 2),
+            total: 243,
+        }];
+        resp.no_header = true;
+
+        let out = render(&resp, Format::Text, &opts());
+
+        assert_eq!(out, "1 \tone\n2 \ttwo\n── big.md:3-243 not shown\n");
+    }
+
+    #[test]
+    fn no_header_names_crlf_lossy_and_resolver_in_the_footer_on_a_complete_read() {
+        let mut b = block("mix.txt", 1, 2, 2);
+        b.crlf = true;
+        b.lossy_lines = vec![1];
+        b.lines = vec![line(1, Marker::None, "one"), line(2, Marker::None, "two")];
+        let mut resp = targets(vec![b], 0);
+        resp.no_header = true;
+
+        let out = render(&resp, Format::Text, &opts());
+
+        assert_eq!(
+            out,
+            "1 \tone\n2 \ttwo\n── mix.txt: crlf \u{b7} non-UTF-8 line 1\n"
+        );
+    }
+
+    #[test]
+    fn no_header_names_a_guessed_resolver_in_the_footer() {
+        let mut b = block("door.kt", 3, 3, 3);
+        b.resolver = Some(Resolver::Heuristic("plaintext"));
+        b.lines = vec![line(3, Marker::None, "fun close() {}")];
+        let mut resp = targets(vec![b], 0);
+        resp.no_header = true;
+
+        let out = render(&resp, Format::Text, &opts());
+
+        assert_eq!(
+            out,
+            "3 \tfun close() {}\n── door.kt: via heuristic (plaintext)\n"
+        );
+    }
+
+    #[test]
+    fn header_on_carries_crlf_and_lossy_in_the_header_not_a_footer_note() {
+        let mut b = block("mix.txt", 1, 2, 2);
+        b.crlf = true;
+        b.lossy_lines = vec![1];
+        b.lines = vec![line(1, Marker::None, "one"), line(2, Marker::None, "two")];
+        let resp = targets(vec![b], 0);
+
+        let out = render(&resp, Format::Text, &opts());
+
+        assert_eq!(
+            out,
+            "── mix.txt  (1-2 of 2) \u{b7} crlf \u{b7} non-UTF-8 line 1\n1 \tone\n2 \ttwo\n"
+        );
+        assert!(!out.contains("mix.txt: "), "{out}");
+    }
+
+    #[test]
+    fn no_header_no_numbers_on_a_file_with_no_trailing_newline_adds_none_of_its_own() {
+        let mut b = block("noeof.txt", 1, 3, 3);
+        b.no_trailing_newline = true;
+        b.lines = vec![
+            line(1, Marker::None, "a"),
+            line(2, Marker::None, "b"),
+            line(3, Marker::None, "c"),
+        ];
+        let mut resp = targets(vec![b], 0);
+        resp.no_header = true;
+
+        let out = render(&resp, Format::Text, &RenderOptions {
+            numbers: false,
+            quiet: false,
+        });
+
+        // `sed -n '1,3p'` on a file whose last line has no `\n` prints none of its own either.
+        assert_eq!(out, "a\nb\nc");
+    }
+
+    #[test]
+    fn header_on_still_adds_the_synthetic_trailing_newline() {
+        // Control: the byte-faithful contract only applies to `--no-header --no-numbers`
+        // together — with the header on, `no_trailing_newline` changes nothing.
+        let mut b = block("noeof.txt", 1, 3, 3);
+        b.no_trailing_newline = true;
+        b.lines = vec![
+            line(1, Marker::None, "a"),
+            line(2, Marker::None, "b"),
+            line(3, Marker::None, "c"),
+        ];
+        let resp = targets(vec![b], 0);
+
+        let out = render(&resp, Format::Text, &RenderOptions {
+            numbers: false,
+            quiet: false,
+        });
+
+        assert!(out.ends_with("c\n"), "{out}");
+    }
+
+    fn outline(entries: &[(usize, usize, &str)]) -> Response {
+        let block = OutlineBlock {
+            target: "lib.rs".to_owned(),
+            path: PathBuf::from("lib.rs"),
+            entries: entries
+                .iter()
+                .map(|(line, end_line, sig)| OutlineEntry {
+                    sig: (*sig).to_owned(),
+                    line: *line,
+                    end_line: *end_line,
+                })
+                .collect(),
+            omitted: false,
+        };
+        let mut resp = response("show", Body::Outline(vec![block]), 0);
+        resp.footer.summary = "showed 1 target · 2 definitions".to_owned();
+        resp
+    }
+
+    #[test]
+    fn an_outline_prints_a_range_a_tab_and_the_signature_and_one_number_for_a_one_line_definition()
+    {
+        let resp = outline(&[
+            (3, 9, "pub fn open(path: &Path) -> File {"),
+            (12, 12, "const CAP: usize = 20;"),
+        ]);
+
+        assert_eq!(
+            render(&resp, Format::Text, &opts()),
+            "── lib.rs\n3-9\tpub fn open(path: &Path) -> File {\n12\tconst CAP: usize = 20;\n\
+             ── showed 1 target · 2 definitions\n"
+        );
+    }
+
+    #[test]
+    fn an_outline_under_no_header_prints_only_its_entries() {
+        let mut resp = outline(&[(3, 9, "fn open() {")]);
+        resp.no_header = true;
+
+        assert_eq!(render(&resp, Format::Text, &opts()), "3-9\tfn open() {\n");
+    }
+
+    #[test]
+    fn an_outline_renders_the_same_struct_as_json() {
+        let resp = outline(&[(3, 9, "fn open() {")]);
+        let value: serde_json::Value =
+            serde_json::from_str(&render(&resp, Format::Json, &opts())).expect("valid JSON");
+
+        assert_eq!(
+            value["outline"][0]["entries"][0],
+            serde_json::json!({"sig": "fn open() {", "line": 3, "end_line": 9})
+        );
+        assert_eq!(value["outline"][0]["omitted"], false);
+        assert!(value["outline"][0].get("sha").is_none());
     }
 
     #[test]
@@ -1534,72 +2197,81 @@ mod tests {
         let mut b = block("a.ts", 9, 10, 1234);
         b.lines = vec![
             line(9, Marker::None, "kept"),
-            line(1234, Marker::Replaced, "replaced"),
+            line(10, Marker::Replaced, "replaced"),
         ];
         let out = render(&targets(vec![b], 0), Format::Text, &RenderOptions {
             numbers: false,
             quiet: false,
-            cost_first: false,
         });
 
         assert!(out.contains("\nkept\nreplaced\n"), "{out}");
     }
 
     #[test]
+    fn no_numbers_separates_non_adjacent_context_groups_with_a_dashes_line() {
+        let mut b = block("g.txt", 2, 11, 12);
+        b.lines = vec![
+            line(2, Marker::Context, "2"),
+            line(3, Marker::Hit, "needle"),
+            line(4, Marker::Context, "4"),
+            line(9, Marker::Context, "9"),
+            line(10, Marker::Hit, "needle"),
+            line(11, Marker::Context, "11"),
+        ];
+        let out = render(&targets(vec![b], 0), Format::Text, &RenderOptions {
+            numbers: false,
+            quiet: false,
+        });
+
+        assert!(
+            out.contains("4\n--\n9\n"),
+            "a gap between two context groups needs a separator when there is no number \
+             gutter to show it: {out}"
+        );
+    }
+
+    #[test]
+    fn numbers_on_prints_no_dashes_separator_between_context_groups() {
+        let mut b = block("g.txt", 2, 11, 12);
+        b.lines = vec![
+            line(2, Marker::Context, "2"),
+            line(3, Marker::Hit, "needle"),
+            line(9, Marker::Context, "9"),
+        ];
+        let out = render(&targets(vec![b], 0), Format::Text, &opts());
+
+        assert!(!out.contains("--"), "{out}");
+    }
+
+    #[test]
     fn quiet_keeps_the_header_and_the_footer_and_drops_the_content() {
         let mut b = block("a.ts", 1, 2, 2);
-        b.sha = Some(sha("0e1f0e1f0e1f"));
         b.lines = vec![line(1, Marker::None, "one"), line(2, Marker::None, "two")];
         let mut resp = targets(vec![b], 0);
         resp.footer.summary = "showed 1 file".to_owned();
 
         assert_eq!(
             render(&resp, Format::Text, &quiet()),
-            "── a.ts  (1-2 of 2) · sha:0e1f0e1f0e1f\n── showed 1 file\n"
+            "── a.ts  (1-2 of 2)\n── showed 1 file\n"
         );
     }
 
     #[test]
-    fn footer_names_every_omission_in_push_order_then_the_cost() {
+    fn footer_names_every_omission_in_push_order() {
         let mut resp = targets(vec![], 3600);
         resp.footer.summary = "find 'onBack' · 4 hits in 2 files · searched 31 files".to_owned();
         resp.omitted = vec![Omission::HitCap { hits: 312, cap: 50 }, Omission::Ignored {
             gitignore: 9,
             hidden: 3,
             other: 0,
+            dirs: IgnoredDirs::default(),
         }];
         let out = render(&resp, Format::Text, &opts());
 
         assert_eq!(
             out,
             "── find 'onBack' · 4 hits in 2 files · searched 31 files · over the 50-hit cap · \
-             narrow the pattern or the paths, or --files · ignored 12 (gitignore 9 · hidden 3) · \
-             ~0.9k tokens\n"
-        );
-    }
-
-    #[test]
-    fn cost_first_puts_the_cost_line_before_the_first_header() {
-        let mut b = block("a.ts", 9, 10, 1234);
-        b.lines = vec![line(9, Marker::None, "kept")];
-        let out = render(&targets(vec![b], 3600), Format::Text, &RenderOptions {
-            numbers: true,
-            quiet: false,
-            cost_first: true,
-        });
-
-        assert_eq!(first_line(&out), "── ~0.9k tokens", "{out}");
-    }
-
-    #[test]
-    fn without_cost_first_the_header_stays_first() {
-        let mut b = block("a.ts", 9, 10, 1234);
-        b.lines = vec![line(9, Marker::None, "kept")];
-        let out = render(&targets(vec![b], 3600), Format::Text, &opts());
-
-        assert!(
-            first_line(&out).starts_with("── a.ts"),
-            "the header leads unless --all asked for the cost first: {out}"
+             narrow the pattern or the paths, or --files · ignored 12 (gitignore 9 · hidden 3)\n"
         );
     }
 
@@ -1612,6 +2284,7 @@ mod tests {
                 gitignore: 9,
                 hidden: 3,
                 other: 0,
+                dirs: IgnoredDirs::default(),
             },
             Omission::HitCap { hits: 312, cap: 50 },
         ];
@@ -1620,7 +2293,97 @@ mod tests {
         assert_eq!(
             out,
             "── find 'onBack' · ignored 12 (gitignore 9 · hidden 3) · over the 50-hit cap · \
-             narrow the pattern or the paths, or --files · ~0.9k tokens\n"
+             narrow the pattern or the paths, or --files\n"
+        );
+    }
+
+    fn named(names: &[&str], more: usize) -> NamedDirs {
+        NamedDirs {
+            named: names.iter().map(|name| (*name).to_owned()).collect(),
+            more,
+        }
+    }
+
+    fn ignored(files: (usize, usize), gitignore: NamedDirs, hidden: NamedDirs) -> Omission {
+        Omission::Ignored {
+            gitignore: files.0,
+            hidden: files.1,
+            other: 0,
+            dirs: IgnoredDirs { gitignore, hidden },
+        }
+    }
+
+    #[test]
+    fn ignored_directories_follow_the_file_counts_grouped_by_the_source_that_pruned_them() {
+        assert_eq!(
+            ignored((1, 2), named(&["target"], 0), named(&[".github"], 0)).to_string(),
+            "ignored 3 (gitignore 1 \u{b7} hidden 2) \u{b7} ignored dirs (gitignore target/ \u{b7} \
+             hidden .github/)"
+        );
+    }
+
+    #[test]
+    fn a_source_that_pruned_no_directory_is_not_named() {
+        assert_eq!(
+            ignored((0, 0), named(&["target", "build"], 0), named(&[], 0)).to_string(),
+            "ignored dirs (gitignore target/, build/)"
+        );
+        assert_eq!(
+            ignored((0, 0), named(&[], 0), named(&[".github"], 0)).to_string(),
+            "ignored dirs (hidden .github/)"
+        );
+    }
+
+    #[test]
+    fn ignored_files_alone_print_no_directory_list() {
+        assert_eq!(
+            ignored((1, 2), named(&[], 0), named(&[], 0)).to_string(),
+            "ignored 3 (gitignore 1 \u{b7} hidden 2)"
+        );
+    }
+
+    #[test]
+    fn each_source_counts_the_directories_it_pruned_past_the_named_ones() {
+        assert_eq!(
+            ignored((0, 0), named(&["a", "b", "c", "d"], 3), named(&[".e"], 2)).to_string(),
+            "ignored dirs (gitignore a/, b/, c/, d/ (+3 more) \u{b7} hidden .e/ (+2 more))"
+        );
+    }
+
+    #[test]
+    fn a_control_character_in_a_directory_name_is_escaped_onto_the_footer_line() {
+        let out = ignored((0, 0), named(&[], 0), named(&[".a\nb", ".c\td"], 0)).to_string();
+
+        assert_eq!(out, "ignored dirs (hidden .a\\nb/, .c\\td/)");
+        assert!(!out.contains('\n'), "{out:?}");
+    }
+
+    #[test]
+    fn a_directory_name_with_no_control_character_is_written_as_is() {
+        assert_eq!(
+            ignored((0, 0), named(&["caf\u{e9} dir"], 0), named(&[], 0)).to_string(),
+            "ignored dirs (gitignore caf\u{e9} dir/)"
+        );
+    }
+
+    #[test]
+    fn ignored_directories_reach_json_per_source_as_names_and_a_more_count() {
+        let mut resp = targets(vec![], 0);
+        resp.omitted = vec![ignored((0, 1), named(&["target"], 2), named(&[".a\nb"], 0))];
+        let value: serde_json::Value =
+            serde_json::from_str(&render(&resp, Format::Json, &opts())).expect("valid JSON");
+
+        assert_eq!(
+            value["omitted"][0]["ignored"],
+            serde_json::json!({
+                "gitignore": 0,
+                "hidden": 1,
+                "other": 0,
+                "dirs": {
+                    "gitignore": {"named": ["target"], "more": 2},
+                    "hidden": {"named": [".a\nb"], "more": 0},
+                },
+            })
         );
     }
 
@@ -1628,11 +2391,12 @@ mod tests {
     fn every_omission_renders_the_words_its_worked_example_uses() {
         assert_eq!(
             Omission::Window {
+                target: "big.md".to_owned(),
                 shown: (1, 200),
                 total: 243,
             }
             .to_string(),
-            ":201-243 not shown"
+            "big.md:201-243 not shown"
         );
         assert_eq!(
             Omission::Budget {
@@ -1718,14 +2482,11 @@ mod tests {
         assert_eq!(resp.stats.tokens_est(), Some(450));
 
         resp.footer.summary = "showed 1 file".to_owned();
-        assert_eq!(
-            render(&resp, Format::Text, &opts()),
-            "── showed 1 file · ~0.5k tokens\n"
-        );
+        assert_eq!(render(&resp, Format::Text, &opts()), "── showed 1 file\n");
     }
 
     #[test]
-    fn the_text_cost_and_the_json_cost_come_from_one_number() {
+    fn the_json_cost_stays_and_the_text_footer_drops_it() {
         // Token estimates are bytes ÷ 4, so 3600 bytes is 900 tokens.
         let mut resp = targets(vec![block("a.ts", 1, 1, 1)], 3600);
         resp.footer.summary = "showed 1 file".to_owned();
@@ -1735,15 +2496,7 @@ mod tests {
             serde_json::from_str(&render(&resp, Format::Json, &opts())).expect("valid json");
 
         assert_eq!(json["stats"]["tokens_est"], 900);
-        assert!(text.ends_with("· ~0.9k tokens\n"), "{text}");
-        assert_eq!(cost_segment(900), "~0.9k tokens");
-    }
-
-    #[test]
-    fn cost_segment_uses_thousands_only_where_a_tenth_reads() {
-        assert_eq!(cost_segment(210), "~0.2k tokens");
-        assert_eq!(cost_segment(2600), "~2.6k tokens");
-        assert_eq!(cost_segment(99), "~99 tokens");
+        assert!(!text.contains("tokens"), "{text}");
     }
 
     #[test]
@@ -1822,7 +2575,7 @@ mod tests {
             "── .claude/plans/rt-fe-wire-and-retire-BRIEF.md\n\
              549:\t## Back navigation\n\
              550-\tThe «onBack» handler …\n\
-             ── 4 hits in 2 files · searched 31 files · ~0.9k tokens\n"
+             ── 4 hits in 2 files · searched 31 files\n"
         );
     }
 
@@ -1903,7 +2656,7 @@ mod tests {
     }
 
     #[test]
-    fn one_edit_renders_its_region_and_a_check_and_sha_footer() {
+    fn a_clean_single_edit_renders_one_line_with_the_check_and_sha_pair() {
         let mut result = edit_result("src/store/usage.ts", 1, vec![42]);
         result.match_kind = "exact".to_owned();
         result.region = Some(Region {
@@ -1921,11 +2674,93 @@ mod tests {
 
         assert_eq!(
             out,
-            "── src/store/usage.ts · 1 replacement · line 42 · exact\n\
+            "── src/store/usage.ts · 1 replacement · line 42 · check: structure ok · \
+             sha:e77be77be77b→b410b410b410\n"
+        );
+    }
+
+    #[test]
+    fn a_normalized_single_edit_renders_the_full_echo_region_and_a_check_and_sha_footer() {
+        let mut result = edit_result("src/store/usage.ts", 1, vec![42]);
+        result.match_kind = "normalized (\u{2013} \u{2192} -)".to_owned();
+        result.region = Some(Region {
+            start: 40,
+            end: 44,
+            lines: vec![
+                line(40, Marker::None, "export function usage() {"),
+                line(42, Marker::Replaced, "  const cap = 20"),
+                line(44, Marker::None, "}"),
+            ],
+        });
+        result.check = Some(structure_ok());
+
+        let out = render(&edit_response(vec![result], 840), Format::Text, &opts());
+
+        assert_eq!(
+            out,
+            "── src/store/usage.ts · 1 replacement · line 42 · normalized (\u{2013} \u{2192} -)\n\
              40 \texport function usage() {\n\
              42~\t  const cap = 20\n\
              44 \t}\n\
-             ── check: structure ok · sha:e77be77be77b→b410b410b410 · ~0.2k tokens\n"
+             ── check: structure ok · sha:e77be77be77b→b410b410b410\n"
+        );
+    }
+
+    #[test]
+    fn a_guessed_span_renders_the_full_echo_even_though_the_match_was_exact() {
+        let mut result = edit_result("greet.kt", 1, vec![6]);
+        result.match_kind = "exact".to_owned();
+        result.resolver = Some("span guessed (plaintext heuristic)");
+        result.region = Some(Region {
+            start: 5,
+            end: 6,
+            lines: vec![
+                line(5, Marker::None, "// limit"),
+                line(6, Marker::Replaced, "val limit = 30"),
+            ],
+        });
+
+        let out = render(&edit_response(vec![result], 40), Format::Text, &opts());
+
+        assert!(
+            out.contains("6~\t"),
+            "an exact match at a guessed span is not \"nothing else to confirm\": {out}"
+        );
+        assert!(out.contains("span guessed (plaintext heuristic)"), "{out}");
+    }
+
+    #[test]
+    fn a_truncated_span_s_gap_omission_is_dropped_from_a_terse_one_liner() {
+        let mut result = edit_result("plain.txt", 1, (10..=19).collect());
+        result.match_kind = "exact".to_owned();
+        result.region = Some(Region {
+            start: 9,
+            end: 20,
+            lines: vec![
+                line(9, Marker::None, "line 9"),
+                line(10, Marker::Replaced, "LINE 10"),
+                line(11, Marker::Replaced, "LINE 11"),
+                Line {
+                    number: 0,
+                    marker: Marker::Gap,
+                    text: ":12-17 not shown".into(),
+                },
+                line(18, Marker::Replaced, "LINE 18"),
+                line(19, Marker::Replaced, "LINE 19"),
+                line(20, Marker::None, "line 20"),
+            ],
+        });
+        let mut resp = edit_response(vec![result], 200);
+        resp.omitted = vec![Omission::RegionGap {
+            not_shown: vec![(12, 17)],
+            path: None,
+        }];
+
+        let out = render(&resp, Format::Text, &opts());
+
+        assert!(
+            !out.contains("not shown"),
+            "the gap named a hole in the echo that terse no longer prints: {out}"
         );
     }
 
@@ -1944,7 +2779,7 @@ mod tests {
 
         assert_eq!(
             out,
-            "── check: structure ok · sha:e77be77be77b→b410b410b410 · ~0.2k tokens\n"
+            "── check: structure ok · sha:e77be77be77b→b410b410b410\n"
         );
     }
 
@@ -2013,7 +2848,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_edit_drops_the_per_result_check_line_for_an_aggregate_summary() {
+    fn a_clean_batch_edit_renders_only_the_aggregate_summary_with_no_per_file_echo() {
         let mut first = edit_result("src/a.ts", 1, vec![42]);
         first.check = Some(structure_ok());
         let second = edit_result("src/b.ts", 1, vec![3]);
@@ -2036,14 +2871,25 @@ mod tests {
 
         assert_eq!(
             out,
-            "── src/a.ts · 1 replacement · line 42\n\
-             ── src/b.ts · 1 replacement · line 3\n\
-             ── src/c.ts · inserted 1 line after line 1\n\
-             ── 3 files · 3 edits · all applied · checks: structure ok ×3 · ~0.4k tokens\n"
+            "── 3 files · 3 edits · all applied · checks: structure ok ×3\n"
         );
-        assert!(
-            !out.contains("sha:"),
-            "a batch has no single before/after pair to report"
+    }
+
+    #[test]
+    fn an_unclean_batch_edit_renders_the_full_per_file_echo_for_every_result() {
+        let first = edit_result("src/a.ts", 1, vec![42]);
+        let mut second = edit_result("src/b.ts", 1, vec![3]);
+        second.match_kind = "normalized (\u{2013} \u{2192} -)".to_owned();
+        let mut resp = edit_response(vec![first, second], 900);
+        resp.footer.summary = "2 files · 2 edits · all applied".to_owned();
+
+        let out = render(&resp, Format::Text, &opts());
+
+        assert_eq!(
+            out,
+            "── src/a.ts · 1 replacement · line 42\n\
+             ── src/b.ts · 1 replacement · line 3 · normalized (\u{2013} \u{2192} -)\n\
+             ── 2 files · 2 edits · all applied\n"
         );
     }
 
@@ -2118,7 +2964,8 @@ mod tests {
 
         assert_eq!(
             first_line(&out),
-            "── src/store/usage.ts · 4 replacements · lines 12, 42, 57, 88"
+            "── src/store/usage.ts · 4 replacements · lines 12, 42, 57, 88 · \
+             sha:e77be77be77b→b410b410b410"
         );
     }
 
@@ -2138,7 +2985,7 @@ mod tests {
         let out = render(&edit_response(vec![after_a_line], 0), Format::Text, &opts());
         assert_eq!(
             first_line(&out),
-            "── src/app.ts · inserted 1 line after line 3"
+            "── src/app.ts · inserted 1 line after line 3 · sha:e77be77be77b→b410b410b410"
         );
 
         let before_a_symbol = EditResult {
@@ -2159,7 +3006,8 @@ mod tests {
         );
         assert_eq!(
             first_line(&out),
-            "── src/store/usage.ts · inserted 1 line before #usage (line 38)"
+            "── src/store/usage.ts · inserted 1 line before #usage (line 38) · \
+             sha:e77be77be77b→b410b410b410"
         );
     }
 
@@ -2176,7 +3024,7 @@ mod tests {
             serde_json::from_str(&render(&resp, Format::Json, &opts())).expect("valid json");
 
         assert!(
-            text.contains("── check: structure ok · sha:e77be77be77b→b410b410b410 · normalized · "),
+            text.contains("── check: structure ok · sha:e77be77be77b→b410b410b410 · normalized"),
             "{text}"
         );
         assert_eq!(keys(&value), [
@@ -2319,7 +3167,6 @@ mod tests {
         let mut b = block("src/store/usage.ts#usage", 38, 61, 212);
         b.path = PathBuf::from("src/store/usage.ts");
         b.resolver = Some(Resolver::TreeSitter);
-        b.sha = Some(sha("e77be77be77b"));
         b.lines = vec![line(
             38,
             Marker::None,
@@ -2335,7 +3182,7 @@ mod tests {
         assert_eq!(keys(&value), ["omitted", "stats", "targets"]);
         let target = &value["targets"][0];
         assert_eq!(keys(target), [
-            "end", "lines", "path", "resolver", "sha", "start", "target", "total"
+            "end", "lines", "path", "resolver", "start", "target", "total"
         ]);
         assert_eq!(target["resolver"], "tree-sitter");
         assert_eq!(value["stats"]["tokens_est"], 210);
@@ -2382,7 +3229,6 @@ mod tests {
     #[test]
     fn the_same_response_renders_byte_identically_and_without_colour() {
         let mut b = block("a.ts", 1, 2, 2);
-        b.sha = Some(sha("0e1f0e1f0e1f"));
         b.lines = vec![line(1, Marker::Added, "one"), line(2, Marker::None, "two")];
         let mut resp = targets(vec![b], 840);
         resp.footer.summary = "showed 1 file".to_owned();
@@ -2849,6 +3695,22 @@ mod tests {
                 },
                 r"«a\|b» had no hits, read grep-style as «a|b»",
             ),
+            (
+                Omission::CaseFolded { hits: 1 },
+                "1 hit matches only ignoring case (-s for exact case)",
+            ),
+            (
+                Omission::CaseFolded { hits: 3 },
+                "3 hits match only ignoring case (-s for exact case)",
+            ),
+            (
+                Omission::CaseInsensitiveOnly { hits: 1 },
+                "1 hit matches only ignoring case",
+            ),
+            (
+                Omission::CaseInsensitiveOnly { hits: 3 },
+                "3 hits match only ignoring case",
+            ),
         ];
         for (omission, expected) in cases {
             assert_eq!(omission.to_string(), expected);
@@ -2887,18 +3749,13 @@ mod tests {
     }
 
     #[test]
-    fn a_crlf_file_names_it_between_the_span_and_the_sha() {
+    fn a_crlf_file_names_it_after_the_span() {
         let mut crlf = block("a.txt", 1, 3, 3);
-        crlf.sha = Some(sha("0123456789ab"));
         crlf.crlf = true;
-        assert_eq!(
-            header_of(crlf),
-            "── a.txt  (1-3 of 3) · crlf · sha:0123456789ab"
-        );
+        assert_eq!(header_of(crlf), "── a.txt  (1-3 of 3) · crlf");
 
-        let mut lf = block("a.txt", 1, 3, 3);
-        lf.sha = Some(sha("0123456789ab"));
-        assert_eq!(header_of(lf), "── a.txt  (1-3 of 3) · sha:0123456789ab");
+        let lf = block("a.txt", 1, 3, 3);
+        assert_eq!(header_of(lf), "── a.txt  (1-3 of 3)");
 
         let mut bare = bare_block("a.txt");
         bare.crlf = true;
@@ -2909,31 +3766,29 @@ mod tests {
     fn lossy_lines_follow_crlf_and_list_at_most_five() {
         let lossy = |lines: Vec<usize>, crlf: bool| {
             let mut b = block("latin1.txt", 1, 40, 40);
-            b.sha = Some(sha("0123456789ab"));
             b.crlf = crlf;
             b.lossy_lines = lines;
             header_of(b)
         };
         assert_eq!(
             lossy(vec![3, 7], false),
-            "── latin1.txt  (1-40 of 40) · non-UTF-8 lines 3, 7 · sha:0123456789ab"
+            "── latin1.txt  (1-40 of 40) · non-UTF-8 lines 3, 7"
         );
         assert_eq!(
             lossy(vec![3, 7], true),
-            "── latin1.txt  (1-40 of 40) · crlf · non-UTF-8 lines 3, 7 · sha:0123456789ab"
+            "── latin1.txt  (1-40 of 40) · crlf · non-UTF-8 lines 3, 7"
         );
         assert_eq!(
             lossy(vec![3, 7, 9, 12, 15, 20, 31], false),
-            "── latin1.txt  (1-40 of 40) · non-UTF-8 lines 3, 7, 9, 12, 15 (+2 more) · \
-             sha:0123456789ab"
+            "── latin1.txt  (1-40 of 40) · non-UTF-8 lines 3, 7, 9, 12, 15 (+2 more)"
         );
         assert_eq!(
             lossy(vec![3, 7, 9, 12, 15], false),
-            "── latin1.txt  (1-40 of 40) · non-UTF-8 lines 3, 7, 9, 12, 15 · sha:0123456789ab"
+            "── latin1.txt  (1-40 of 40) · non-UTF-8 lines 3, 7, 9, 12, 15"
         );
         assert_eq!(
             lossy(vec![3], false),
-            "── latin1.txt  (1-40 of 40) · non-UTF-8 line 3 · sha:0123456789ab"
+            "── latin1.txt  (1-40 of 40) · non-UTF-8 line 3"
         );
     }
 

@@ -1,0 +1,8 @@
+COMMAND
+cat long.txt
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show long.txt --all --no-header --no-numbers
+===END===
+COMPARE read

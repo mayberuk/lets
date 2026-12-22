@@ -1,0 +1,8 @@
+COMMAND
+rg -F 'foo + ' src
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find -F 'foo + ' src --no-numbers
+===END===
+COMPARE search

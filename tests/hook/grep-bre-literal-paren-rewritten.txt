@@ -1,0 +1,8 @@
+COMMAND
+grep -rn 'call(x)' src/
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find --hidden --no-ignore --exclude '.git/**' 'call[(]x[)]' src/
+===END===
+COMPARE search

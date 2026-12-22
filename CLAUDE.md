@@ -14,17 +14,21 @@ arch, no index, no daemon, no config file.
 | `just lint` | `cargo +nightly fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo-deny`, `cargo-machete`, `scripts/deps-gate.sh` |
 | `just check` | `lint` then `test`; the pre-commit and CI gate |
 | `just docs` | regenerate `docs/examples/` from passing trycmd cases |
+| `just site` | `bun install --frozen-lockfile` and build the website in `site/` to `site/dist/` |
+| `just site-check` | `site`, then check the built site; its own workflow, `site.yml`, not part of `check` |
 | `just bench-gate` | wall-clock and allocation gates against `bench/gates.rs` |
 | `just bench-baseline` | regenerate `bench/baselines/`; the diff is reviewed |
 | `just smoke-agent` | real `claude -p`, two arms, on demand; never CI |
 | `just release-check` | musl static build, binary size, `dist plan` |
+| `command claude plugin validate mod` / `command claude plugin test mod` | the mod's own checks; local, needs `claude` |
+| `LETS_LIVE_SMOKE=1 cargo nextest run --test smoke_agent --test smoke --run-ignored only` | live Haiku smoke of the mod; on demand, never CI |
 
 Harness detail and the sandbox contract: `CONTRIBUTING.md`.
 
 ## Rules: `.claude/rules/`, five global and four scoped
 - **Comments**: why-not-what, default none. `comments.md`
 - **Engineering**: YAGNI ladder, one `Error` enum, no one-impl trait, mechanical over prose. `engineering.md`
-- **Stack**: the crate table, gate 17, ctx7 first. `stack.md`
+- **Stack**: the crate table, gate 18, ctx7 first. `stack.md`
 - **Testing**: tiers, expected from the requirement, negative controls, sandbox. `testing.md`
 - **Performance**: gates in `bench/gates.rs`, expected and forbidden optimizations. `performance.md`
 - **Contract** (`src/output.rs`, `src/main.rs`, `tests/**`): footer names every omission, exit codes in one place, stream discipline. `contract.md`
@@ -43,9 +47,15 @@ Harness detail and the sandbox contract: `CONTRIBUTING.md`.
 - A blocked heredoc-to-stdin, or an edit that changes bytes outside the matched span.
 
 ## Hard constraints
-- Rust. `lets hooks install claude-code` and `lets hooks install codex` merge every discovery
-  tier they support into that agent's own user-level settings; nothing is appended to the system
-  prompt and no shell alias is needed.
+- Rust is the product language. The one TypeScript surface is the Claude Code mod under `mod/`.
+  It is embedded in the binary, and `lets hooks install claude-code` writes it out, so its
+  version always matches the binary. `lets hooks install claude-code` writes the mod, adds its
+  directory to `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`, and keeps the PreToolUse
+  hook as the fallback when mods are off. `lets hooks install codex` merges every tier Codex
+  supports into its user-level hooks. Two built-in passages are replaced (the Bash tool's
+  avoid-cat paragraph and the prefer-dedicated-tools line), nothing is appended to the system
+  prompt, and no shell alias is needed. On the 5-minute prompt cache the mod also keeps the main
+  conversation's cache warm during pauses; `LETS_KEEP_WARM=0` turns that off.
 - Never published to crates.io. The installer refuses when a different `lets` is already on
   `PATH`, naming it.
 - stdout is the answer, stderr is diagnostics plus `ERROR_CODE`, stdin is accepted wherever

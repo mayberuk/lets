@@ -1,0 +1,82 @@
+{
+ "A|lets show src/usage.ts#usage": {
+  "out": "── src/usage.ts#usage  (3-9 of 13 · via tree-sitter)\n3 \texport function usage(id: string) {\n4 \t  const now = Date.now()\n5 \t  const cap = 10\n6 \t  if (!id) return\n7 \t  if (count(id) > cap) return\n8 \t  return total(id, now)\n9 \t}\n── showed 1 target · 7 lines\n",
+  "code": 0,
+  "next": "A"
+ },
+ "A|lets show src/usage.ts src/config.ts": {
+  "out": "── src/usage.ts  (1-13 of 13)\n 1 \timport { usageCap } from './config'\n 2 \t\n 3 \texport function usage(id: string) {\n 4 \t  const now = Date.now()\n 5 \t  const cap = 10\n 6 \t  if (!id) return\n 7 \t  if (count(id) > cap) return\n 8 \t  return total(id, now)\n 9 \t}\n10 \t\n11 \tfunction total(id: string, now: number) {\n12 \t  return now - count(id)\n13 \t}\n── src/config.ts  (1-2 of 2)\n 1 \texport const usageCap = 10\n 2 \texport const retries = 3\n── showed 2 targets · 15 lines\n",
+  "code": 0,
+  "next": "A"
+ },
+ "A|lets find usageCap": {
+  "out": "── src/config.ts\n1:\texport const «usageCap» = 10\n2-\texport const retries = 3\n── src/usage.ts\n1:\timport { «usageCap» } from './config'\n2-\t\n3-\texport function usage(id: string) {\n4-\t  const now = Date.now()\n5-\t  const cap = 10\n6-\t  if (!id) return\n── 2 hits in 2 files · searched 2 files · expanded 2 hits to ±5 lines\n",
+  "code": 0,
+  "next": "A"
+ },
+ "A|lets find cap src": {
+  "out": "── src/config.ts\n1:\texport const usage«Cap» = 10\n2-\texport const retries = 3\n── src/usage.ts\n1:\timport { usage«Cap» } from './config'\n2-\t\n3-\texport function usage(id: string) {\n4-\t  const now = Date.now()\n5:\t  const «cap» = 10\n6-\t  if (!id) return\n7:\t  if (count(id) > «cap») return\n8-\t  return total(id, now)\n9-\t}\n── 4 hits in 2 files · searched 2 files · expanded 2 hits to enclosing symbols · 2 hits to ±5 lines · 2 hits match only ignoring case (-s for exact case)\n",
+  "code": 0,
+  "next": "A"
+ },
+ "A|lets edit src/usage.ts --old 'const cap = 10' --new 'const cap = 20'": {
+  "out": "── src/usage.ts · 1 replacement · line 5 · check: structure ok · sha:6fae9e67700e→06aa54dff860\n",
+  "code": 0,
+  "next": "B"
+ },
+ "A|lets edit src/usage.ts --old 'const cap = 15' --new 'const cap = 20'": {
+  "out": "--old not found in src/usage.ts\n  nearest: line 5\t  const cap = 10\nERROR_CODE=not_found\n",
+  "code": 1,
+  "next": "A"
+ },
+ "A|lets edit src/usage.ts --old 'return total(id, now)' --new 'return total(id, now))'": {
+  "out": "── src/usage.ts · 1 replacement · line 8 · REVERTED\n7 \t  if (count(id) > cap) return\n8~\t  return total(id, now))          ← parse error\n9 \t}\n── check: failed → reverted · file unchanged · sha:6fae9e67700e\nstructure check failed for src/usage.ts: failed\nERROR_CODE=check_failed\n",
+  "code": 3,
+  "next": "A"
+ },
+ "A|lets edit src/usage.ts --old 'return' --new 'return undefined'": {
+  "out": "src/usage.ts is ambiguous (4 candidates)\n  src/usage.ts:6\t  if (!id) return\n  src/usage.ts:7\t  if (count(id) > cap) return\n  src/usage.ts:8\t  return total(id, now)\n  src/usage.ts:12\t  return now - count(id)\nERROR_CODE=ambiguous\n",
+  "code": 2,
+  "next": "A"
+ },
+ "B|lets show src/usage.ts#usage": {
+  "out": "── src/usage.ts#usage  (3-9 of 13 · via tree-sitter)\n3 \texport function usage(id: string) {\n4 \t  const now = Date.now()\n5 \t  const cap = 20\n6 \t  if (!id) return\n7 \t  if (count(id) > cap) return\n8 \t  return total(id, now)\n9 \t}\n── showed 1 target · 7 lines\n",
+  "code": 0,
+  "next": "B"
+ },
+ "B|lets show src/usage.ts src/config.ts": {
+  "out": "── src/usage.ts  (1-13 of 13)\n 1 \timport { usageCap } from './config'\n 2 \t\n 3 \texport function usage(id: string) {\n 4 \t  const now = Date.now()\n 5 \t  const cap = 20\n 6 \t  if (!id) return\n 7 \t  if (count(id) > cap) return\n 8 \t  return total(id, now)\n 9 \t}\n10 \t\n11 \tfunction total(id: string, now: number) {\n12 \t  return now - count(id)\n13 \t}\n── src/config.ts  (1-2 of 2)\n 1 \texport const usageCap = 10\n 2 \texport const retries = 3\n── showed 2 targets · 15 lines\n",
+  "code": 0,
+  "next": "B"
+ },
+ "B|lets find usageCap": {
+  "out": "── src/config.ts\n1:\texport const «usageCap» = 10\n2-\texport const retries = 3\n── src/usage.ts\n1:\timport { «usageCap» } from './config'\n2-\t\n3-\texport function usage(id: string) {\n4-\t  const now = Date.now()\n5-\t  const cap = 20\n6-\t  if (!id) return\n── 2 hits in 2 files · searched 2 files · expanded 2 hits to ±5 lines\n",
+  "code": 0,
+  "next": "B"
+ },
+ "B|lets find cap src": {
+  "out": "── src/config.ts\n1:\texport const usage«Cap» = 10\n2-\texport const retries = 3\n── src/usage.ts\n1:\timport { usage«Cap» } from './config'\n2-\t\n3-\texport function usage(id: string) {\n4-\t  const now = Date.now()\n5:\t  const «cap» = 20\n6-\t  if (!id) return\n7:\t  if (count(id) > «cap») return\n8-\t  return total(id, now)\n9-\t}\n── 4 hits in 2 files · searched 2 files · expanded 2 hits to enclosing symbols · 2 hits to ±5 lines · 2 hits match only ignoring case (-s for exact case)\n",
+  "code": 0,
+  "next": "B"
+ },
+ "B|lets edit src/usage.ts --old 'const cap = 10' --new 'const cap = 20'": {
+  "out": "--old not found in src/usage.ts\n  nearest: line 5\t  const cap = 20\nERROR_CODE=not_found\n",
+  "code": 1,
+  "next": "B"
+ },
+ "B|lets edit src/usage.ts --old 'const cap = 15' --new 'const cap = 20'": {
+  "out": "--old not found in src/usage.ts\n  nearest: line 5\t  const cap = 20\nERROR_CODE=not_found\n",
+  "code": 1,
+  "next": "B"
+ },
+ "B|lets edit src/usage.ts --old 'return total(id, now)' --new 'return total(id, now))'": {
+  "out": "── src/usage.ts · 1 replacement · line 8 · REVERTED\n7 \t  if (count(id) > cap) return\n8~\t  return total(id, now))          ← parse error\n9 \t}\n── check: failed → reverted · file unchanged · sha:06aa54dff860\nstructure check failed for src/usage.ts: failed\nERROR_CODE=check_failed\n",
+  "code": 3,
+  "next": "B"
+ },
+ "B|lets edit src/usage.ts --old 'return' --new 'return undefined'": {
+  "out": "src/usage.ts is ambiguous (4 candidates)\n  src/usage.ts:6\t  if (!id) return\n  src/usage.ts:7\t  if (count(id) > cap) return\n  src/usage.ts:8\t  return total(id, now)\n  src/usage.ts:12\t  return now - count(id)\nERROR_CODE=ambiguous\n",
+  "code": 2,
+  "next": "B"
+ }
+}

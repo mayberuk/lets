@@ -1,0 +1,8 @@
+COMMAND
+cat src/a.ts src/b.ts
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show src/a.ts src/b.ts --all --no-numbers
+===END===
+COMPARE read

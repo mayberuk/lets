@@ -1,0 +1,8 @@
+COMMAND
+rg -c foo src
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find -s --count 'foo' src
+===END===
+COMPARE search-count

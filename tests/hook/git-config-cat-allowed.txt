@@ -1,0 +1,4 @@
+COMMAND
+cat .git/config
+===END===
+VERDICT allow

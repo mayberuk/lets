@@ -1,0 +1,12 @@
+COMMAND
+head -n 3 src/n.txt src/b.ts
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show src/n.txt:1-3 src/b.ts:1-3 --no-numbers
+===END===
+COMPARE read
+ORACLE
+# head prints a ==> file <== header before each of two files, which lets show does not.
+head -n 3 src/n.txt; head -n 3 src/b.ts
+===END===

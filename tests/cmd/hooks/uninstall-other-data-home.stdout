@@ -1,0 +1,7 @@
+files before: 6
+removed the PreToolUse hook
+removed the SessionStart hook
+removed the SubagentStart hook
+removed the lets mod
+files after: 0
+plugin dirs mentions: 0

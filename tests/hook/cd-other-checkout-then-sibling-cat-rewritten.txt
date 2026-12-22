@@ -1,0 +1,9 @@
+CWD checkouts/main
+COMMAND
+cd ../wt && cat ../main/m.ts
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: cd ../wt && lets show ../main/m.ts --all --no-header --no-numbers
+===END===
+COMPARE read

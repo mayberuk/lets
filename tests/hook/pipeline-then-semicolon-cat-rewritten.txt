@@ -1,0 +1,8 @@
+COMMAND
+grep -n a src/grep.txt | sort | head -4; cat src/a.ts 2>/dev/null
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: grep -n a src/grep.txt | sort | head -4; lets show src/a.ts --all --no-header --no-numbers
+===END===
+COMPARE chain

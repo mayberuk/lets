@@ -34,6 +34,13 @@ impl Cli {
         {
             args.order = op_order(sub);
         }
+        if let (Verb::Find(args), Some(sub)) = (&mut cli.verb, matches.subcommand_matches("find")) {
+            args.globs = glob_order(
+                sub,
+                std::mem::take(&mut args.globs),
+                std::mem::take(&mut args.exclude),
+            );
+        }
         if let Verb::Find(args) = &cli.verb
             && args.grep.invert_match
         {
@@ -70,8 +77,8 @@ fn repeatable_switches(command: Command) -> Command {
 const INVERT_MATCH_REFUSED: &str = "lets find has no -v: it prints matching lines only \u{b7} use \
                                     grep -v to print the lines that do not match\n";
 
-const IF_SHA_USAGE: &str =
-    "--if takes sha: and 12 or more lowercase hex digits, as a show header prints it";
+const IF_SHA_USAGE: &str = "--if takes sha: and 12 or more lowercase hex digits, as an earlier \
+                            `lets edit` result prints it";
 
 fn if_sha(value: &str) -> Result<String, String> {
     let hex = value.strip_prefix("sha:").unwrap_or(value);
@@ -187,12 +194,16 @@ pub enum Verb {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ShowArgs {
+    /// Print the first N output lines, target headers included; the footer names the cut
+    #[arg(long, alias = "max-lines", value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    pub head: Option<usize>,
     // Unlike edit/transform, `show` has no `--from -` batch form to stand in for targets.
     #[arg(required = true)]
     pub targets: Vec<String>,
-    // 200: the corpus's measured p75 full-read is 211 lines.
-    #[arg(long, default_value_t = 200)]
+    // 100: Opus's lets reads had a median of 138 lines against 55 for raw reads.
+    #[arg(long, default_value_t = 100)]
     pub window: usize,
     #[arg(long)]
     pub all: bool,
@@ -204,17 +215,44 @@ pub struct ShowArgs {
     pub context: Option<usize>,
     #[arg(long)]
     pub no_numbers: bool,
+    /// Print no header line, and no footer line when nothing was left out
+    #[arg(long)]
+    pub no_header: bool,
+    /// Print each definition's line range and first line instead of the file's content
+    #[arg(long)]
+    pub outline: bool,
+}
+
+/// `--exclude GLOB` is `-g '!GLOB'`; interleaved with `-g` by argv position so a later flag can
+/// still override an earlier one, the way ripgrep's overrides do.
+fn glob_order(sub: &ArgMatches, globs: Vec<String>, excludes: Vec<String>) -> Vec<String> {
+    let mut indexed: Vec<(usize, String)> = Vec::new();
+    if let Some(indices) = sub.indices_of("globs") {
+        indexed.extend(indices.zip(globs));
+    }
+    if let Some(indices) = sub.indices_of("exclude") {
+        indexed.extend(indices.zip(excludes.into_iter().map(|glob| format!("!{glob}"))));
+    }
+    indexed.sort_unstable_by_key(|(at, _)| *at);
+    indexed.into_iter().map(|(_, glob)| glob).collect()
 }
 
 #[derive(Debug, Args, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct FindArgs {
+    /// Print the first N output lines of the search; the footer names the cut
+    #[arg(long, alias = "max-lines", value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    pub head: Option<usize>,
     pub pattern: String,
     pub paths: Vec<String>,
     #[arg(short = 'F', long)]
     pub fixed_string: bool,
-    #[arg(short = 'i', long)]
+    #[arg(short = 'i', long, conflicts_with = "case_sensitive")]
     pub ignore_case: bool,
+    /// Force exact case; default is smart case, insensitive only when the pattern has no
+    /// uppercase letter
+    #[arg(short = 's', long = "case-sensitive")]
+    pub case_sensitive: bool,
     #[arg(short = 'w', long)]
     pub word: bool,
     // 50: the SWE-agent-tuned cap on over-cap search suppression.
@@ -226,6 +264,9 @@ pub struct FindArgs {
     pub count: bool,
     #[arg(short = 'g', long = "glob", visible_alias = "include")]
     pub globs: Vec<String>,
+    /// Prune a path from the walk, exactly `-g '!GLOB'` in the order given relative to `-g`
+    #[arg(long)]
+    pub exclude: Vec<String>,
     #[arg(long)]
     pub hidden: bool,
     #[arg(short = 'A')]
@@ -234,6 +275,16 @@ pub struct FindArgs {
     pub before: Option<usize>,
     #[arg(short = 'C')]
     pub context: Option<usize>,
+    /// Print hit lines only, never the enclosing symbol or the lines around a hit
+    #[arg(long)]
+    pub no_expand: bool,
+    /// Print hit lines with no number gutter
+    #[arg(long)]
+    pub no_numbers: bool,
+    /// Exit 0 over the hit cap, matching grep's own exit-0-on-any-match (including a truncated
+    /// one), so a rewritten `grep ... && ...` chain keeps grep's exit-status parity
+    #[arg(long)]
+    pub cap_exit_0: bool,
     #[command(flatten)]
     pub grep: GrepCompat,
 }
@@ -266,20 +317,24 @@ pub struct GrepCompat {
 pub struct EditArgs {
     pub target: Option<String>,
     pub more_targets: Vec<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub old: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub new: Option<String>,
     #[arg(long)]
     pub all: bool,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub expect: Option<String>,
     #[arg(long)]
     pub expect_all: bool,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub insert_after: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub insert_before: Option<String>,
+    /// Read a batch from stdin; `-` is the only accepted value. Fenced form: a `@@ file` (or
+    /// `@@ file insert-after @'regex'`) header, then one or more `<<<<<<< old` / `======= new` /
+    /// `>>>>>>>` blocks — the header covers every block until the next `@@`. A JSONL form is also
+    /// accepted, one edit object per line.
     #[arg(long)]
     pub from: Option<String>,
     #[arg(long = "if", value_parser = if_sha)]
@@ -297,11 +352,11 @@ pub struct EditArgs {
 #[derive(Debug, Args)]
 pub struct TransformArgs {
     pub file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub set: Vec<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub delete: Vec<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub append: Vec<String>,
     #[arg(long)]
     pub from: Option<String>,
@@ -392,6 +447,99 @@ mod tests {
     }
 
     #[test]
+    fn edit_values_accept_leading_hyphens() {
+        for (old, new) in [
+            ("- b", "- c"),
+            ("--spring", "-webkit-x"),
+            ("--spring", "--spring"),
+        ] {
+            let cli = Cli::parse_argv(
+                ["lets", "edit", "f", "--old", old, "--new", new].map(OsString::from),
+            )
+            .unwrap();
+            let Verb::Edit(args) = cli.verb else {
+                panic!("expected Verb::Edit");
+            };
+            assert_eq!(args.old.as_deref(), Some(old));
+            assert_eq!(args.new.as_deref(), Some(new));
+        }
+        for flag in ["--expect", "--insert-after", "--insert-before"] {
+            for input in ["- b", "--spring"] {
+                let cli = Cli::parse_argv(
+                    ["lets", "edit", "f", flag, input, "--new", "- c"].map(OsString::from),
+                )
+                .unwrap();
+                let Verb::Edit(args) = cli.verb else {
+                    panic!("expected Verb::Edit");
+                };
+                let value = match flag {
+                    "--expect" => args.expect,
+                    "--insert-after" => args.insert_after,
+                    "--insert-before" => args.insert_before,
+                    _ => unreachable!(),
+                };
+                assert_eq!(value.as_deref(), Some(input));
+                assert_eq!(args.new.as_deref(), Some("- c"));
+            }
+        }
+    }
+
+    #[test]
+    fn edit_missing_old_value_takes_the_next_flag_as_the_value() {
+        let words = ["edit", "f", "--old", "--new", "x"];
+        let cli =
+            Cli::parse_argv(std::iter::once("lets").chain(words).map(OsString::from)).unwrap();
+        let Verb::Edit(args) = cli.verb else {
+            panic!("expected Verb::Edit");
+        };
+        assert_eq!(args.old.as_deref(), Some("--new"));
+        assert!(args.new.is_none());
+        assert_eq!(args.more_targets, ["x"]);
+    }
+
+    #[test]
+    fn transform_values_accept_leading_hyphens() {
+        let cli = Cli::parse_argv(
+            [
+                "lets",
+                "transform",
+                "f.json",
+                "--set",
+                "k=-1",
+                "--set",
+                "-k=1",
+                "--set",
+                "--spring=1",
+                "--delete",
+                "-x",
+                "--delete",
+                "--spring",
+                "--append",
+                "-items[]=x",
+                "--append",
+                "--spring[]=x",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap();
+        let Verb::Transform(args) = cli.verb else {
+            panic!("expected Verb::Transform");
+        };
+        assert_eq!(args.set, ["k=-1", "-k=1", "--spring=1"]);
+        assert_eq!(args.delete, ["-x", "--spring"]);
+        assert_eq!(args.append, ["-items[]=x", "--spring[]=x"]);
+        assert_eq!(args.order, [
+            OpKind::Set,
+            OpKind::Set,
+            OpKind::Set,
+            OpKind::Delete,
+            OpKind::Delete,
+            OpKind::Append,
+            OpKind::Append
+        ]);
+    }
+
+    #[test]
     fn edit_if_flag_fills_if_sha() {
         let cli = Cli::try_parse_from([
             "lets",
@@ -450,12 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn window_defaults_to_200() {
+    fn window_defaults_to_100() {
         let cli = Cli::try_parse_from(["lets", "show", "a.ts"]).unwrap();
         let Verb::Show(args) = cli.verb else {
             panic!("expected Verb::Show");
         };
-        assert_eq!(args.window, 200);
+        assert_eq!(args.window, 100);
     }
 
     #[test]
@@ -673,6 +821,50 @@ mod tests {
         assert_eq!(order, [OpKind::Delete, OpKind::Append]);
     }
 
+    #[test]
+    fn head_accepts_positive_counts_and_refuses_invalid_counts_on_both_verbs() {
+        for verb in ["show", "find"] {
+            for count in ["0", "-1", "nope"] {
+                assert!(Cli::try_parse_from(["lets", verb, "a", "--head", count]).is_err());
+            }
+            let cli = Cli::try_parse_from(["lets", verb, "a", "--head", "1"]).unwrap();
+            let head = match cli.verb {
+                Verb::Show(args) => args.head,
+                Verb::Find(args) => args.head,
+                _ => unreachable!(),
+            };
+            assert_eq!(head, Some(1));
+        }
+    }
+
+    #[test]
+    fn max_lines_is_the_head_cap_codex_reaches_for_on_both_verbs() {
+        for verb in ["show", "find"] {
+            let cli = Cli::try_parse_from(["lets", verb, "a", "--max-lines", "460"]).unwrap();
+            let head = match cli.verb {
+                Verb::Show(args) => args.head,
+                Verb::Find(args) => args.head,
+                _ => unreachable!(),
+            };
+            assert_eq!(head, Some(460));
+            assert!(Cli::try_parse_from(["lets", verb, "a", "--max-lines", "0"]).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "lets",
+                "edit",
+                "a",
+                "--old",
+                "x",
+                "--new",
+                "y",
+                "--max-lines",
+                "3"
+            ])
+            .is_err()
+        );
+    }
+
     fn find(words: &[&str]) -> FindArgs {
         let cli = Cli::parse_argv(words.iter().map(OsString::from)).unwrap();
         let Verb::Find(args) = cli.verb else {
@@ -718,6 +910,12 @@ mod tests {
     }
 
     #[test]
+    fn no_expand_is_off_unless_typed() {
+        assert!(!find(&["lets", "find", "x"]).no_expand);
+        assert!(find(&["lets", "find", "x", "--no-expand"]).no_expand);
+    }
+
+    #[test]
     fn g_glob_and_include_collect_into_globs_in_order() {
         let args = find(&["lets", "find", "x", "-g", "a", "-g", "b", "--include", "c"]);
         assert_eq!(args.globs, ["a", "b", "c"]);
@@ -725,6 +923,49 @@ mod tests {
             "*.ts"
         ]);
         assert!(find(&["lets", "find", "x"]).globs.is_empty());
+    }
+
+    #[test]
+    fn exclude_is_folded_into_globs_as_a_negated_glob() {
+        let args = find(&["lets", "find", "x", "--exclude", "vendor"]);
+        assert_eq!(args.globs, ["!vendor"]);
+        assert!(
+            args.exclude.is_empty(),
+            "exclude drains into globs, not left behind"
+        );
+    }
+
+    #[test]
+    fn exclude_and_glob_interleave_in_argv_order() {
+        let args = find(&[
+            "lets",
+            "find",
+            "x",
+            "-g",
+            "*.ts",
+            "--exclude",
+            "vendor",
+            "-g",
+            "*.tsx",
+        ]);
+        assert_eq!(args.globs, ["*.ts", "!vendor", "*.tsx"]);
+
+        let reversed = find(&["lets", "find", "x", "--exclude", "vendor", "-g", "*.ts"]);
+        assert_eq!(reversed.globs, ["!vendor", "*.ts"]);
+    }
+
+    #[test]
+    fn repeated_exclude_collects_every_value_in_order() {
+        let args = find(&[
+            "lets",
+            "find",
+            "x",
+            "--exclude",
+            "vendor",
+            "--exclude",
+            "dist",
+        ]);
+        assert_eq!(args.globs, ["!vendor", "!dist"]);
     }
 
     #[test]
@@ -874,8 +1115,8 @@ mod tests {
                 assert_eq!(err.kind(), ErrorKind::ValueValidation, "{value}");
                 assert!(
                     err.to_string().contains(
-                        "--if takes sha: and 12 or more lowercase hex digits, as a show header \
-                         prints it"
+                        "--if takes sha: and 12 or more lowercase hex digits, as an earlier \
+                         `lets edit` result prints it"
                     ),
                     "{value}: {err}"
                 );

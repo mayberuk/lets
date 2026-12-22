@@ -1,0 +1,9 @@
+CWD checkouts/wt/apps
+COMMAND
+cat ../../main/m.ts
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show ../../main/m.ts --all --no-header --no-numbers
+===END===
+COMPARE read

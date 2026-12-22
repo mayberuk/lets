@@ -10,6 +10,9 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, not unsound; it reaches only the test build, through trycmd" },
+]
 
 [licenses]
 version = 2

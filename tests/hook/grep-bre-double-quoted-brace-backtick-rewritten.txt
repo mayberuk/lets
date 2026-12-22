@@ -1,0 +1,8 @@
+COMMAND
+grep -n "label={\`" src/grep.txt
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find 'label=[{]`' src/grep.txt
+===END===
+COMPARE search

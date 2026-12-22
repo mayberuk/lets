@@ -1,0 +1,7 @@
+CWD checkouts/wt/apps
+COMMAND
+cat > ../../main/new.ts <<'EOF'
+x
+EOF
+===END===
+VERDICT allow

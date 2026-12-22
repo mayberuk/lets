@@ -210,6 +210,14 @@ fn cmd() {
     // gitignore under `XDG_CONFIG_HOME`, so the runner's own excludes would steer `find`.
     let home = TempDir::new().expect("a temp HOME");
     let home = home.path().to_str().expect("a utf-8 temp path").to_owned();
+    // Go and golangci-lint write caches under the XDG dirs and GOPATH; under HOME they made
+    // `cli/home-is-sandboxed` fail whenever a real-checker case ran first.
+    let tool_state = TempDir::new().expect("a temp dir for checker caches");
+    let tool_state = tool_state
+        .path()
+        .to_str()
+        .expect("a utf-8 temp path")
+        .to_owned();
     // Not under HOME: `cli/home-is-sandboxed` asserts HOME stays empty.
     let runtime = TempDir::new().expect("a temp XDG_RUNTIME_DIR");
     let runtime = runtime
@@ -232,7 +240,9 @@ fn cmd() {
         .env("HOME", &home)
         .env("CODEX_HOME", "")
         .env("XDG_RUNTIME_DIR", &runtime)
-        .env("XDG_CONFIG_HOME", &home)
+        .env("XDG_CONFIG_HOME", &tool_state)
+        .env("XDG_CACHE_HOME", &tool_state)
+        .env("GOPATH", format!("{tool_state}/go"))
         .env("PATH", &path);
 
     // trycmd names every skipped case as it runs; the tool that decided it is only known here.
@@ -412,16 +422,24 @@ fn the_guessed_span_refusal_on_a_lua_function_inserts_after_its_end_at_top_level
 /// A `.toml` case can't unset `LETS_NO_STATS`: trycmd merges the suite env back in after
 /// `[env] remove`.
 #[test]
-fn show_all_prints_the_cost_line_before_the_first_header() {
+fn show_all_never_prints_a_cost_line_even_with_stats_enabled() {
     let sandbox = support::sandbox::sandbox("read");
 
     let run = sandbox.bash("unset LETS_NO_STATS; lets show big.ts --all");
 
     assert_eq!(run.code, 0);
+    assert!(!run.out.contains("tokens"), "{}", run.out);
     let first = run.out.lines().next().expect("show --all has output");
     assert!(
-        first.starts_with("── ~") && first.ends_with(" tokens"),
-        "the cost line must lead: {first}"
+        first.starts_with("── big.ts"),
+        "the header must lead: {first}"
+    );
+
+    let json = sandbox.bash("unset LETS_NO_STATS; lets show big.ts --all --json");
+    assert!(
+        json.out.contains("\"tokens_est\":") && !json.out.contains("\"tokens_est\":null"),
+        "{}",
+        json.out
     );
 }
 

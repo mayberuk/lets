@@ -1,0 +1,8 @@
+COMMAND
+cat src/a.ts || git status
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show src/a.ts --all --no-header --no-numbers || git status
+===END===
+COMPARE chain

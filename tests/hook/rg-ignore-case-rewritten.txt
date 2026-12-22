@@ -1,0 +1,8 @@
+COMMAND
+rg -i FOOBAR src
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find -i 'FOOBAR' src --no-numbers
+===END===
+COMPARE search

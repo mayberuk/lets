@@ -1,2 +1,4 @@
-backstop-blocks-bare-read
+backstop-rewrites-bare-read
+backstop-rewrites-bare-read-on-codex
+backstop-denies-in-place-edit-on-codex
 backstop-allows-piped-read
