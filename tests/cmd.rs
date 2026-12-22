@@ -620,6 +620,21 @@ fn generating_examples_under_two_collations_produces_byte_identical_output() {
     }
 }
 
+/// Consumes the match: many cases share an argv, and one good line must not cover a broken one.
+fn take_line(pasted: &mut Vec<Vec<String>>, argv: &[String]) -> bool {
+    let found = pasted.iter().position(|line| line == argv);
+    found.map(|i| pasted.swap_remove(i)).is_some()
+}
+
+#[test]
+fn one_generated_line_covers_only_one_of_two_cases_with_the_same_args() {
+    let argv = vec!["lets".to_owned(), "show".to_owned()];
+    let mut pasted = vec![argv.clone()];
+
+    assert!(take_line(&mut pasted, &argv));
+    assert!(!take_line(&mut pasted, &argv));
+}
+
 /// Each case's `$` line in `docs/examples` must give a shell the case's own argv when pasted.
 #[test]
 fn every_generated_command_line_pastes_as_its_case_args() {
@@ -663,7 +678,7 @@ fn every_generated_command_line_pastes_as_its_case_args() {
             .current_dir(scratch.path())
             .output()
             .expect("bash runs");
-        let pasted: Vec<Vec<String>> = String::from_utf8_lossy(&parsed.stdout)
+        let mut pasted: Vec<Vec<String>> = String::from_utf8_lossy(&parsed.stdout)
             .split('\u{1e}')
             .map(|rec| rec.split_terminator('\0').map(str::to_owned).collect())
             .collect();
@@ -689,7 +704,7 @@ fn every_generated_command_line_pastes_as_its_case_args() {
                     .iter()
                     .map(|arg| arg.as_str().expect("every arg is a string").to_owned()),
             );
-            if !pasted.contains(&argv) {
+            if !take_line(&mut pasted, &argv) {
                 wrong.push(format!("{}: expected {argv:?}", case.display()));
             }
         }
