@@ -399,7 +399,7 @@ $ lets transform c.json --set '"editor.formatOnSave"=true'
 ```
 
 ```console
-$ lets transform c.json --set a b
+$ lets transform c.json --set '"a"."b"=3'
 ── c.json · json · set "a"."b" · line 4
 2 	  "a.b": 1,
 3 	  "a": {
