@@ -1,0 +1,8 @@
+COMMAND
+grep -r fooBar src
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find --hidden --no-ignore --exclude '.git/**' 'fooBar' src --no-numbers
+===END===
+COMPARE search

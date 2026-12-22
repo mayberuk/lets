@@ -23,23 +23,33 @@ files are skipped unless asked for. Capped at 50 hits by default — over the ca
 printed; instead a bounded map of the files holding the most hits, so the next call can narrow to
 one of them. Replaces `grep -rn` and `rg` run directly in the shell.
 
+Case is smart by default, as in `ripgrep --smart-case`: insensitive when the pattern has no
+uppercase letter, exact otherwise. `-i` forces insensitive; `-s` forces exact case. A hit that
+matched only because case was ignored is named in the footer.
+
 ## Flags
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `-F, --fixed-string` | match the pattern literally, not as a regex | off |
-| `-i, --ignore-case` | case-insensitive | off |
+| `-i, --ignore-case` | force case-insensitive | off |
+| `-s, --case-sensitive` | force exact case, overriding smart case | off |
 | `-w, --word` | match whole words only | off |
 | `--cap <N>` | raise the hit cap (prints hits, not the over-cap map) | 50 |
+| `--cap-exit-0` | over the cap, print the same top-files map but exit 0 instead of 1 — for a rewritten `grep … && …` chain that needs `grep`'s own exit-status parity | off |
 | `-l, --files` | list matching files only, one bare path per line, no cap | off |
 | `-c, --count` | print the footer first, then one `<count>  <path>` row per file | off |
 | `-g, --glob <GLOB>` (alias `--include`) | narrow the walk to paths the glob matches; footer names it | — |
+| `--exclude <GLOB>` | prune a path from the walk; exactly `-g '!GLOB'`, interleaved with `-g` in argv order | — |
 | `--hidden` | include hidden files and directories | off |
 | `-A <N>` | lines of context after a hit | — |
 | `-B <N>` | lines of context before | — |
 | `-C <N>` | lines of context on both sides | — |
+| `--no-expand` | print hit lines only, never the enclosing symbol or the lines around a hit | off |
+| `--no-numbers` | print hit lines with no line-number gutter | off |
 | `--no-ignore` | do not honor `.gitignore`/`.ignore`/global excludes | off |
-| `--allow-outside` | permit a path outside the working tree | off |
+| `--allow-outside` | applies to writes; `find` searches outside the working tree without it | off |
+| `--head <N>` | print the first N output lines; name any cut in a footer, preserving the original footer if removed; text only | unset |
 | `--json` / `--jsonl` | structured output | off |
 | `--budget <N>` | shape the answer to ~N tokens | unset |
 | `--max-bytes <N>` | content budget | 65536 |
@@ -81,6 +91,10 @@ Over the cap, no hit lines print. Instead:
 - A regex holding one of grep's BRE escapes (`\|`, `\(`, `\)`, `\{`, `\}`, `\+`, `\?`) that
   matches nothing is retried read grep-style, and the footer names the reading used:
   `· «A\|B» had no hits, read grep-style as «A|B»`.
+- Smart case folded the search and one or more hits have no case-sensitive match of the pattern:
+  `· 3 hits match only ignoring case (-s for exact case)`.
+- `-s` found no hits, but the same pattern and paths would have without it: `· 3 hits match only
+  ignoring case`, still exit 1 — no `(-s for exact case)` suffix, since `-s` was already given.
 
 ## Exit codes
 
@@ -91,7 +105,6 @@ Over the cap, no hit lines print. Instead:
 | 1 | `over_cap` | hit count exceeded the cap; the top-files map was printed instead |
 | 1 | `invalid_pattern` | the regex does not parse |
 | 4 | `over_budget` | content exceeded `--max-bytes` and no `--budget` was given |
-| 6 | `outside_tree` | a path is outside the working tree; pass `--allow-outside` |
 | 64 | `usage` | malformed flag, e.g. `-v` |
 
 ## Examples
@@ -104,7 +117,7 @@ $ lets find usageCap
 1:  export const «usageCap» = 10
 ── src/usage.ts
 1:  import { «usageCap» } from './config'
-── 2 hits in 2 files · searched 3 files · ~17 tokens
+── 2 hits in 2 files · searched 3 files
 ```
 
 Two patterns at once, with context:
@@ -117,14 +130,46 @@ $ lets find 'Bottom line|Next' small.md
 ── 2 hits in 1 file · searched 1 file
 ```
 
-Over the cap: no hits printed, a map of where they are instead, exit 1:
+Over the cap: the busiest file's first hits are still shown as a preview, then a map of where the
+rest are, exit 1:
 
 ```console
 $ lets find needle many-hits.txt
 ? 1
+── many-hits.txt
+ 1:	«needle»
+ 2:	«needle»
+ 3:	«needle»
+ 4:	«needle»
+ 5:	«needle»
+ 6:	«needle»
+ 7:	«needle»
+ 8:	«needle»
+ 9:	«needle»
+10:	«needle»
 64	many-hits.txt
-── 64 hits in 1 file · searched 1 file · over the 50-hit cap · narrow the pattern or the paths, or --files · top 1 file shown
+── 64 hits in 1 file · searched 1 file · over the 50-hit cap · narrow the pattern or the paths, or --files · first 10 of 64 hits in the busiest file shown · top 1 file shown
 ERROR_CODE=over_cap
+```
+
+`--cap-exit-0` prints the same output but exits 0, so a rewritten `grep … && …` chain sees the
+same has-any-hits exit status `grep` itself would give:
+
+```console
+$ lets find needle many-hits.txt --cap-exit-0
+── many-hits.txt
+ 1:	«needle»
+ 2:	«needle»
+ 3:	«needle»
+ 4:	«needle»
+ 5:	«needle»
+ 6:	«needle»
+ 7:	«needle»
+ 8:	«needle»
+ 9:	«needle»
+10:	«needle»
+64	many-hits.txt
+── 64 hits in 1 file · searched 1 file · over the 50-hit cap · narrow the pattern or the paths, or --files · first 10 of 64 hits in the busiest file shown · top 1 file shown
 ```
 
 Narrowing the walk with a glob, and the control with no glob:

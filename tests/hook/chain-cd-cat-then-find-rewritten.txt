@@ -1,0 +1,8 @@
+COMMAND
+cd pkg/x && cat metrics.go && lets find 'foo' .
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: cd pkg/x && lets show metrics.go --all --no-header --no-numbers && lets find 'foo' .
+===END===
+COMPARE chain

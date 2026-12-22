@@ -1,0 +1,8 @@
+COMMAND
+cd src && cat ../notes.md
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: cd src && lets show ../notes.md --all --no-header --no-numbers
+===END===
+COMPARE read

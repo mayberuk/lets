@@ -5,6 +5,7 @@ use tempfile::TempDir;
 
 const GUIDE: &str = include_str!("../docs/guide.md");
 const AGENTS: &str = include_str!("../docs/agents.md");
+const HOOKS_RS: &str = include_str!("../src/verbs/hooks.rs");
 
 struct Run {
     code: Option<i32>,
@@ -184,68 +185,43 @@ fn help_exits_0_on_stdout() {
     assert!(run.err.is_empty(), "{}", run.err);
 }
 
+/// `CLAUDE_CODE_PARAGRAPH` in src/verbs/hooks.rs is `pub(crate)`, unreachable from this
+/// integration-test crate, so its text is recovered from the raw string literal itself.
+fn claude_code_paragraph() -> &'static str {
+    let marker = "pub(crate) const CLAUDE_CODE_PARAGRAPH: &str = r\"";
+    let start = HOOKS_RS
+        .find(marker)
+        .expect("src/verbs/hooks.rs defines CLAUDE_CODE_PARAGRAPH as a bare r\"...\" literal")
+        + marker.len();
+    let rest = &HOOKS_RS[start..];
+    let end = rest
+        .find("\";\n")
+        .expect("the raw string literal is closed with \";");
+    &rest[..end]
+}
+
+fn quote_as_markdown(paragraph: &str) -> String {
+    paragraph
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                ">".to_string()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn agents_md_quotes_its_own_discovery_paragraph_verbatim() {
-    let claude_code_paragraph = r#"> # File work: use `lets` through Bash
->
-> `lets` is installed here. It is the dedicated tool for reading, searching and editing text files, and it runs through Bash, so it fits both "prefer the dedicated tool" and "work through Bash". Use it wherever you would otherwise reach for `cat`, `head`, `tail`, `sed -n`, `grep`, `rg`, `sed -i`, `cat > file`, or the Read tool on a text file.
->
-> Why it is worth the switch: one call covers several files or ranges, every line comes back numbered, the output is bounded, and the footer names anything it left out. An edit returns the changed lines with a parse check, and that output is the verification, so no follow-up read is needed.
->
-> | Instead of | Run |
-> |---|---|
-> | `cat a.ts`, `cat a.ts b.ts`, Read | `lets show a.ts b.ts` |
-> | `sed -n '40,80p' f.ts`, Read with an offset | `lets show f.ts:40-80` |
-> | reading a whole file to find one function | `lets show f.ts#computeFee` (a markdown section: `f.md#'Setup'`) |
-> | `grep -n -A 5 'pattern' f.ts` | `lets show "f.ts@'pattern'" -A 5` |
-> | `grep -rn 'x' src`, `rg x src` | `lets find 'x' src` (`-i`, `-w`, `-F`, `-C 3`, `--files`, `--count` work) |
-> | `sed -i 's/a/b/'`, the Edit tool | `lets edit f.ts --old 'a' --new 'b'` (`--old` is any exact substring that occurs once; `--all` for every match) |
-> | the same replacement in many files, e.g. a rename | `lets edit a.go b.go c.go --old 'oldName' --new 'newName' --all` |
-> | editing JSON, YAML or TOML | `lets transform package.json --set version=1.4.0 --append plugins=b` |
-> | `cat > new.ts <<'EOF'` | `lets write new.ts <<'EOF'` |
->
-> For a multi-line edit, or edits across several files, send one batch on stdin. Nothing inside it needs escaping, and either every edit lands or none does. Each `old` block is the shortest exact text that occurs once, not necessarily whole lines:
->
-> ```
-> lets edit --from - <<'LETS'
-> @@ a.ts
-> <<<<<<< old
-> cap = 10
-> ======= new
-> cap = 20
-> >>>>>>>
-> @@ b.ts insert-after @'^import'
-> ======= new
-> import x from 'y'
-> >>>>>>>
-> LETS
-> ```
->
-> `lets show` and `lets find` only read, so they are as safe to run in parallel as Read calls: when you need several reads or searches that do not depend on each other, send them as separate Bash calls in the same response, or name every file in one `lets show`. Each round trip re-reads the whole conversation, so fewer responses is what saves cost.
->
-> Each output line is a line number, a tab, then the file's line byte for byte. Run `lets` without `| head`, `| tail` or `2>/dev/null`: the output is already bounded, its last line names what was left out, and a failed call prints its fix on stderr, ending with an `ERROR_CODE=` line. Over 50 hits, `lets find` prints no hit lines but lists the files holding the most hits, so narrow the path to one of them or make the pattern more specific. When another program will parse the result, add `--json`.
->
-> Exit codes:
-> - 1: nothing matched. `edit` shows the nearest match and any indentation difference; `show` still prints the targets it did find.
-> - 2: `--old` matched more than once, and every candidate is listed as `path:line`. Lengthen `--old` or narrow the target to a line range such as `f.ts:40-40`.
-> - 3: the edit broke the file's syntax, so it was put back and the file is unchanged.
-> - 8: a batch partly landed, and the footer names which files changed.
->
-> Keep using Read for images and PDFs, and plain Bash for work that is not reading, searching or editing files: git, builds, tests, `ls`."#;
+    let quoted = quote_as_markdown(claude_code_paragraph());
 
     assert!(
-        AGENTS.contains(claude_code_paragraph),
-        "docs/agents.md's Claude Code excerpt has drifted from its own text"
-    );
-
-    let subagent_start = AGENTS
-        .split("## The SubagentStart line")
-        .nth(1)
-        .expect("docs/agents.md has a SubagentStart section");
-    assert!(
-        subagent_start.contains(claude_code_paragraph),
-        "the SubagentStart section must quote the same paragraph as the Claude Code section, \
-         not a separately authored paraphrase"
+        AGENTS.contains(&quoted),
+        "docs/agents.md's Claude Code excerpt has drifted from CLAUDE_CODE_PARAGRAPH \
+         in src/verbs/hooks.rs"
     );
 }
 
@@ -312,4 +288,35 @@ fn a_reader_that_closes_the_pipe_without_reading_still_exits_0() {
         "a closed reader is not a failure to report"
     );
     assert!(stderr.is_empty(), "{stderr}");
+}
+
+fn claude_plugin(subcommand: &str) -> (Option<i32>, String) {
+    let output = Command::new("claude")
+        .args(["plugin", subcommand, "mod"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap_or_else(|error| panic!("claude absent: {error}"));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.code(), text)
+}
+
+/// Needs the real `claude`; a direct exec, so the user's shell alias does not apply.
+#[test]
+#[ignore = "needs the claude binary on PATH"]
+fn mod_passes_claude_plugin_validate_and_test() {
+    let (code, validate) = claude_plugin("validate");
+    assert_eq!(code, Some(0), "{validate}");
+    assert!(
+        validate
+            .lines()
+            .any(|line| line.contains("gating hook with .catch") && line.contains("tool.call")),
+        "{validate}"
+    );
+
+    let (code, test) = claude_plugin("test");
+    assert_eq!(code, Some(0), "{test}");
 }

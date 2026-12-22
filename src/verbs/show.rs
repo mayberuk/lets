@@ -1,19 +1,31 @@
 //! A target that cannot be resolved fails alone: the rest still render, every failure is
 //! named in the footer and on stderr, and the first in argument order sets the exit.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::cli::{Global, ShowArgs};
 use crate::error::{Candidate, Error, UnsupportedReason};
 use crate::hook::bre;
 use crate::output::{
-    Body, Format, Line, Marker, Omission, Resolver, Response, Sha12, Span, TargetBlock,
+    Body, Format, Line, Marker, Omission, OutlineBlock, OutlineEntry, Resolver, Response, Span,
+    TargetBlock,
 };
 use crate::window::Bounds;
-use crate::{Outcome, atomic, fs, grammars, symbols, target, window};
+use crate::{Outcome, fs, grammars, symbols, target, window};
 
-pub fn run(args: &ShowArgs, global: &Global, _format: Format) -> Outcome {
+pub fn run(args: &ShowArgs, global: &Global, format: Format) -> Outcome {
+    if args.head.is_some() && format != Format::Text {
+        return Outcome::failed("show", Error::Usage {
+            message: "--head is text-only and cannot be combined with --json or --jsonl".to_owned(),
+        });
+    }
+    if args.outline {
+        return outline(args, global);
+    }
     let mut response = Response::empty("show");
+    response.no_header = args.no_header;
+    response.head = args.head;
     let mut blocks = Vec::with_capacity(args.targets.len());
     let mut errors = Vec::new();
 
@@ -97,6 +109,186 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+/// 120 chars keeps 99% of definition first lines whole in this crate (p99 96) and in one
+/// TypeScript codebase (p99 115), and 95% in another (p95 117).
+const OUTLINE_SIG_CAP: usize = 120;
+
+/// Bounded by `--max-bytes` rather than an entry count: a signature's length varies ten-fold.
+fn outline(args: &ShowArgs, global: &Global) -> Outcome {
+    if let Some(conflict) = args.targets.iter().find_map(|raw| narrowed(raw)) {
+        return Outcome::failed("show", conflict);
+    }
+    // Entries carry no file column, so `--no-header` on several targets would run one file's
+    // definitions into the next with nothing to tell them apart.
+    if args.no_header && args.targets.len() > 1 {
+        return Outcome::failed("show", Error::Usage {
+            message: "--outline --no-header prints no file name, and several targets need one \
+                      \u{b7} pass one target at a time"
+                .to_owned(),
+        });
+    }
+    let mut response = Response::empty("show");
+    response.no_header = args.no_header;
+    response.head = args.head;
+    let mut blocks = Vec::with_capacity(args.targets.len());
+    let mut errors = Vec::new();
+    for raw in &args.targets {
+        match outline_of(raw, global) {
+            Ok(block) => blocks.push(block),
+            Err(error) => {
+                response.omitted.push(Omission::Unresolved {
+                    target: raw.clone(),
+                    error: error.slug(),
+                });
+                errors.push(error);
+            },
+        }
+    }
+
+    let (mut room, mut full, mut cut, mut left_out) = (global.max_bytes, false, 0, 0);
+    for block in &mut blocks {
+        let mut kept = 0;
+        while !full && kept < block.entries.len() {
+            let entry = &mut block.entries[kept];
+            let was_cut = cap_sig(&mut entry.sig);
+            let bytes = entry_bytes(entry);
+            full = bytes > room;
+            if !full {
+                room -= bytes;
+                cut += usize::from(was_cut);
+                kept += 1;
+            }
+        }
+        if kept < block.entries.len() {
+            left_out += block.entries.len() - kept;
+            block.entries.truncate(kept);
+            block.omitted = true;
+        }
+    }
+    if cut > 0 {
+        response.omitted.push(Omission::LongLinesCut { lines: cut });
+    }
+    if left_out > 0 {
+        response.omitted.push(Omission::OutlineTrimmed {
+            limit: global.max_bytes,
+            definitions: left_out,
+        });
+    }
+
+    let (resolved, shown) = (
+        blocks.len(),
+        blocks.iter().map(|block| block.entries.len()).sum(),
+    );
+    response.stats.lines = shown;
+    response.stats.bytes = global.max_bytes - room;
+    response.footer.summary = format!(
+        "showed {resolved} target{} · {shown} definition{}",
+        plural(resolved),
+        plural(shown)
+    );
+    response.body = Body::Outline(blocks);
+    match Error::all(errors) {
+        None => Outcome::ok(response),
+        Some(failure) if resolved == 0 => Outcome::failed("show", failure),
+        Some(failure) => Outcome::partial(response, failure),
+    }
+}
+
+/// An outline reads whole files, so a target that narrows one asks a different question.
+fn narrowed(raw: &str) -> Option<Error> {
+    let form = match target::parse(raw).kind {
+        target::Kind::Whole => return None,
+        target::Kind::Line(_) => ":line",
+        target::Kind::Range(..) => ":a-b",
+        target::Kind::Symbol(_) => "#symbol",
+        target::Kind::Regex { .. } => "@'regex'",
+    };
+    Some(Error::Usage {
+        message: format!(
+            "--outline reads whole files, and {raw} is a {form} target · drop the {form} or \
+             --outline"
+        ),
+    })
+}
+
+fn outline_of(raw: &str, global: &Global) -> Result<OutlineBlock, Error> {
+    let path = target::parse(raw).path;
+    std::fs::canonicalize(&path).map_err(|source| {
+        mistyped(raw, Error::Io {
+            path: path.clone(),
+            source,
+        })
+    })?;
+    let file = read_text(&path, global.max_file_bytes).map_err(|error| mistyped(raw, error))?;
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    let lang = grammars::from_extension(&extension).ok_or_else(|| Error::NoGrammar {
+        path: path.clone(),
+        ext: extension.clone().into_owned(),
+    })?;
+    let lines: Vec<&str> = file.content.lines().collect();
+    let entries = definition_spans(lang, &file.content)
+        .into_iter()
+        .filter_map(|(line, end_line)| {
+            Some(OutlineEntry {
+                sig: lines.get(line.checked_sub(1)?)?.trim_start().to_owned(),
+                line,
+                end_line: end_line.clamp(line, lines.len()),
+            })
+        })
+        .collect();
+    Ok(OutlineBlock {
+        target: raw.to_owned(),
+        path,
+        entries,
+        omitted: false,
+    })
+}
+
+/// In source order, an enclosing definition before one that starts on its first line.
+fn definition_spans(lang: grammars::Language, content: &str) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = match symbols::query(lang) {
+        Some(query) => {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(grammars::language(lang))
+                .expect("a bundled grammar's ABI matches the linked runtime");
+            parser.parse(content, None).map_or_else(Vec::new, |tree| {
+                symbols::definitions(&query, tree.root_node(), content)
+                    .iter()
+                    .map(|defined| (defined.line, defined.end_line))
+                    .collect()
+            })
+        },
+        None => symbols::markdown_sections(content)
+            .into_iter()
+            .map(|(_, start, end)| (start, end))
+            .collect(),
+    };
+    spans.sort_by_key(|&(line, end_line)| (line, std::cmp::Reverse(end_line)));
+    spans
+}
+
+/// Cut with the mark a long line gets, so a cut signature says so on its own line too.
+fn cap_sig(sig: &mut String) -> bool {
+    let Some((at, _)) = sig.char_indices().nth(OUTLINE_SIG_CAP) else {
+        return false;
+    };
+    sig.truncate(at);
+    sig.push('\u{2026}');
+    true
+}
+
+/// The bytes `{line}[-{end_line}]\t{sig}\n` renders to.
+fn entry_bytes(entry: &OutlineEntry) -> usize {
+    let digits = |n: usize| n.checked_ilog10().map_or(1, |log| log as usize + 1);
+    let range = if entry.end_line == entry.line {
+        digits(entry.line)
+    } else {
+        digits(entry.line) + 1 + digits(entry.end_line)
+    };
+    range + 1 + entry.sig.len() + 1
+}
+
 fn resolve(
     raw: &str,
     args: &ShowArgs,
@@ -104,12 +296,17 @@ fn resolve(
     omitted: &mut Vec<Omission>,
 ) -> Result<TargetBlock, Error> {
     let parsed = target::parse(raw);
-    // Containment is checked on the canonical path but the typed one is read, so messages carry
-    // no machine-specific absolute path.
-    fs::guard_scope(&parsed.path, global.allow_outside)?;
+    std::fs::canonicalize(&parsed.path).map_err(|source| {
+        mistyped(raw, Error::Io {
+            path: parsed.path.clone(),
+            source,
+        })
+    })?;
     let file =
         read_text(&parsed.path, global.max_file_bytes).map_err(|error| mistyped(raw, error))?;
-    let total = file.content.lines().count();
+    let newlines = fs::count_byte(file.content.as_bytes(), b'\n');
+    let open_ended = !file.content.is_empty() && !file.content.ends_with('\n');
+    let total = newlines + usize::from(open_ended);
 
     // `window::Bounds` has no zero-line range, so an empty file gets a bare header and no span.
     if total == 0 && matches!(parsed.kind, target::Kind::Whole) {
@@ -122,7 +319,7 @@ fn resolve(
             resolver: None,
             crlf: false,
             lossy_lines: Vec::new(),
-            sha: Some(file.sha),
+            no_trailing_newline: false,
             lines: Vec::new(),
         });
     }
@@ -130,7 +327,10 @@ fn resolve(
     let (bounds, truncation, resolver) = match &parsed.kind {
         target::Kind::Whole => {
             let size = if args.all { total } else { args.window };
-            let (bounds, omission) = window::window(total, size);
+            let (bounds, mut omission) = window::window(total, size);
+            if let Some(Omission::Window { target, .. }) = &mut omission {
+                raw.clone_into(target);
+            }
             // Recorded even when nothing is left: `--window 0` is a narrowing the footer names.
             let named = omission.is_some();
             omitted.extend(omission);
@@ -173,7 +373,8 @@ fn resolve(
         },
     };
 
-    let lines = lines_in(&file.content, bounds);
+    let crlf = mostly_crlf(&file.content, newlines);
+    let lines = lines_in(file.content, bounds, total);
     Ok(TargetBlock {
         target: raw.to_owned(),
         path: parsed.path,
@@ -185,13 +386,13 @@ fn resolve(
         window: truncation,
         not_shown: truncation.map(|_| (bounds.end + 1, total)),
         resolver,
-        crlf: mostly_crlf(&file.content),
+        crlf,
         lossy_lines: file
             .lossy_lines
             .into_iter()
             .filter(|line| (bounds.start..=bounds.end).contains(line))
             .collect(),
-        sha: Some(file.sha),
+        no_trailing_newline: bounds.end == total && open_ended,
         lines,
     })
 }
@@ -209,22 +410,22 @@ fn mistyped(raw: &str, error: Error) -> Error {
 }
 
 /// `str::lines` drops the `\r` of a CRLF ending, so the header is the only place it shows.
-fn mostly_crlf(content: &str) -> bool {
+fn mostly_crlf(content: &str, lf: usize) -> bool {
+    if fs::count_byte(content.as_bytes(), b'\r') == 0 {
+        return false;
+    }
     let crlf = content.matches("\r\n").count();
-    let lf = content.bytes().filter(|byte| *byte == b'\n').count();
     crlf > lf - crlf
 }
 
 struct Text {
     content: String,
-    sha: Sha12,
     lossy_lines: Vec<usize>,
 }
 
 fn read_text(path: &Path, max_file_bytes: u64) -> Result<Text, Error> {
     match fs::read(path, max_file_bytes) {
         Ok(file) => Ok(Text {
-            sha: file.sha(),
             content: file.content,
             lossy_lines: Vec::new(),
         }),
@@ -248,7 +449,7 @@ enum LossyOutcome {
 }
 
 /// Unlike `fs::read`, decodes invalid UTF-8 lossily so a Latin-1 file `edit` can change stays
-/// readable; only a NUL or a UTF-16 BOM is binary. The sha is the raw bytes', for `edit --if`.
+/// readable; only a NUL or a UTF-16 BOM is binary.
 fn read_lossy(path: &Path, max_file_bytes: u64) -> Result<LossyOutcome, Error> {
     let raw = std::fs::read(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
@@ -275,7 +476,6 @@ fn read_lossy(path: &Path, max_file_bytes: u64) -> Result<LossyOutcome, Error> {
         .map(|(index, _)| index + 1)
         .collect();
     Ok(LossyOutcome::Text(Text {
-        sha: atomic::hash12(&raw),
         content: String::from_utf8_lossy(&raw).into_owned(),
         lossy_lines,
     }))
@@ -373,18 +573,31 @@ fn not_found(raw: &str, what: String) -> Error {
     }
 }
 
-fn lines_in(content: &str, bounds: Bounds) -> Vec<Line> {
-    content
-        .lines()
-        .enumerate()
-        .skip(bounds.start - 1)
-        .take(bounds.end + 1 - bounds.start)
-        .map(|(index, text)| Line {
-            number: index + 1,
-            marker: Marker::None,
-            text: text.to_owned(),
-        })
-        .collect()
+/// A window over the whole file borrows its lines from the file, leaked for the rest of the
+/// process: a copy per line cost 12% of `show --all` on 8 MiB. A narrower window copies, so a file
+/// shown in part is still freed.
+fn lines_in(content: String, bounds: Bounds, total: usize) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(bounds.end + 1 - bounds.start);
+    let line = |(index, text): (usize, Cow<'static, str>)| Line {
+        number: index + 1,
+        marker: Marker::None,
+        text,
+    };
+    if bounds.start == 1 && bounds.end == total {
+        let content: &'static str = content.leak();
+        lines.extend(content.lines().map(Cow::Borrowed).enumerate().map(line));
+    } else {
+        lines.extend(
+            content
+                .lines()
+                .enumerate()
+                .skip(bounds.start - 1)
+                .take(bounds.end + 1 - bounds.start)
+                .map(|(index, text)| (index, Cow::Owned(text.to_owned())))
+                .map(line),
+        );
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -420,6 +633,9 @@ mod tests {
             before: None,
             context: None,
             no_numbers: false,
+            no_header: false,
+            outline: false,
+            head: None,
         }
     }
 
@@ -459,7 +675,6 @@ mod tests {
         let rendered = crate::output::render(&outcome.response, Format::Text, &RenderOptions {
             numbers: true,
             quiet: false,
-            cost_first: false,
         });
         rendered
             .lines()
@@ -488,7 +703,7 @@ mod tests {
         assert_eq!(block.not_shown, None);
         assert_eq!(block.lines.len(), 64);
         assert_eq!(block.lines[63].number, 64);
-        assert!(block.sha.is_some());
+        assert_eq!(header(&outcome), "── small.md  (1-64 of 64)");
         assert!(outcome.response.omitted.is_empty());
         assert!(outcome.error.is_none(), "every target resolved");
         assert_eq!(
@@ -500,7 +715,7 @@ mod tests {
     #[test]
     fn a_whole_file_over_the_window_names_the_range_the_window_and_the_rest() {
         let Some(dir) = repo() else { return };
-        write(dir.path(), "big.md", &numbered(243));
+        write(dir.path(), "big.md", &numbered(301));
 
         let outcome = show(&args(&["big.md"]), &global());
 
@@ -510,22 +725,56 @@ mod tests {
             Some(Span {
                 start: 1,
                 end: 200,
-                total: 243
+                total: 301
             })
         );
         assert_eq!(block.window, Some(200));
-        assert_eq!(block.not_shown, Some((201, 243)));
+        assert_eq!(block.not_shown, Some((201, 301)));
         assert_eq!(block.lines.len(), 200);
         assert!(matches!(outcome.response.omitted.as_slice(), [
             Omission::Window {
                 shown: (1, 200),
-                total: 243
+                total: 301,
+                target,
             }
-        ]));
+        ] if target == "big.md"));
         assert!(
-            header(&outcome).contains("(1-200 of 243 · window 200 · :201-243 not shown)"),
+            header(&outcome).contains("(1-200 of 301 · window 200 · :201-301 not shown)"),
             "{}",
             header(&outcome)
+        );
+    }
+
+    #[test]
+    fn default_window_absorbs_150_lines_but_cuts_151_and_names_each_target() {
+        let Some(dir) = repo() else { return };
+        write(dir.path(), "medium.txt", &numbered(150));
+        write(dir.path(), "big.txt", &numbered(151));
+        write(dir.path(), "larger.txt", &numbered(212));
+        let mut args = args(&["medium.txt", "big.txt", "larger.txt"]);
+        args.window = 100;
+
+        let outcome = show(&args, &global());
+
+        assert!(outcome.error.is_none());
+        let shown = blocks(&outcome);
+        assert_eq!(shown[0].lines.len(), 150);
+        assert_eq!(shown[0].lines[149].number, 150);
+        assert_eq!(shown[0].window, None);
+        assert_eq!(shown[0].not_shown, None);
+        assert_eq!(shown[1].lines.len(), 100);
+        assert_eq!(shown[1].not_shown, Some((101, 151)));
+        assert_eq!(shown[2].lines.len(), 100);
+        assert_eq!(shown[2].not_shown, Some((101, 212)));
+        let rendered = crate::output::render(&outcome.response, Format::Text, &RenderOptions {
+            numbers: true,
+            quiet: false,
+        });
+        assert_eq!(
+            rendered.lines().last(),
+            Some(
+                "── showed 3 targets · 350 lines · big.txt:101-151 not shown · larger.txt:101-212 not shown"
+            )
         );
     }
 
@@ -589,10 +838,7 @@ mod tests {
         assert_eq!(block.lines.last().map(|line| line.number), Some(6));
         assert_eq!(
             header(&outcome),
-            format!(
-                "── usage.ts#usage  (3-6 of 8 · via tree-sitter) · sha:{}",
-                block.sha.as_ref().expect("a read file has a sha").as_str()
-            )
+            "── usage.ts#usage  (3-6 of 8 · via tree-sitter)"
         );
     }
 
@@ -809,18 +1055,9 @@ mod tests {
         assert_eq!(block.lines.len(), 8);
         assert_eq!(block.lines[2].text, "line 3 caf\u{fffd}");
         assert_eq!(block.lossy_lines, [3, 7]);
-        let sha = block.sha.as_ref().expect("a read file has a sha");
-        assert_eq!(
-            sha.as_str(),
-            &blake3::hash(&raw).to_hex().as_str()[..12],
-            "the sha is the bytes on disk, the one `edit --if` compares"
-        );
         assert_eq!(
             header(&outcome),
-            format!(
-                "── latin1.txt  (1-8 of 8) · non-UTF-8 lines 3, 7 · sha:{}",
-                sha.as_str()
-            )
+            "── latin1.txt  (1-8 of 8) · non-UTF-8 lines 3, 7"
         );
     }
 
@@ -962,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_outside_the_working_tree_is_refused_and_shows_nothing() {
+    fn a_path_outside_the_working_tree_reads_without_allow_outside() {
         let Some(_repo) = repo() else { return };
         let outside = TempDir::new().expect("a second, unrelated temp dir");
         write(outside.path(), "elsewhere.md", "secret\n");
@@ -975,12 +1212,44 @@ mod tests {
 
         let outcome = show(&args(&[&target]), &global());
 
-        assert!(blocks(&outcome).is_empty());
-        assert!(
-            matches!(outcome.error, Some(Error::OutsideTree { .. })),
-            "{:?}",
-            outcome.error
-        );
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(only(&outcome).lines.len(), 1);
+        assert_eq!(only(&outcome).lines[0].text, "secret");
+    }
+
+    #[test]
+    fn an_outline_outside_the_working_tree_reads_without_allow_outside() {
+        let Some(_repo) = repo() else { return };
+        let outside = TempDir::new().expect("an unrelated temp dir");
+        let path = write(outside.path(), "elsewhere.rs", "fn outside() {}\n");
+        let target = path.to_str().expect("temp paths are UTF-8");
+        let mut args = args(&[target]);
+        args.outline = true;
+
+        let outcome = show(&args, &global());
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let Body::Outline(blocks) = &outcome.response.body else {
+            panic!("expected Body::Outline");
+        };
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].entries.len(), 1);
+        assert_eq!(blocks[0].entries[0].sig, "fn outside() {}");
+    }
+
+    #[test]
+    fn a_symlink_outside_the_working_tree_reads_without_allow_outside() {
+        let Some(dir) = repo() else { return };
+        let outside = TempDir::new().expect("an unrelated temp dir");
+        let path = write(outside.path(), "elsewhere.md", "outside content\n");
+        std::os::unix::fs::symlink(path, dir.path().join("link.md"))
+            .expect("a symlink outside the tree");
+
+        let outcome = show(&args(&["link.md"]), &global());
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(only(&outcome).lines.len(), 1);
+        assert_eq!(only(&outcome).lines[0].text, "outside content");
     }
 
     #[test]
@@ -1001,13 +1270,13 @@ mod tests {
 
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
         assert_eq!(only(&outcome).lines.len(), 1);
+        assert_eq!(only(&outcome).lines[0].text, "secret");
     }
 
     fn rendered(outcome: &Outcome, format: Format) -> String {
         crate::output::render(&outcome.response, format, &RenderOptions {
             numbers: true,
             quiet: false,
-            cost_first: false,
         })
     }
 
@@ -1123,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn every_failing_target_is_the_call_s_error_in_argument_order() {
+    fn an_outside_target_still_reads_beside_a_failing_target() {
         let Some(dir) = repo() else { return };
         write(dir.path(), "a.md", &numbered(3));
         let outside = TempDir::new().expect("a second, unrelated temp dir");
@@ -1137,17 +1406,11 @@ mod tests {
 
         let outcome = show(&args(&["a.md", "a.md:900", &escaped]), &global());
 
-        assert_eq!(blocks(&outcome).len(), 1);
-        match &outcome.error {
-            Some(Error::Several { errors }) => assert!(
-                matches!(errors.as_slice(), [
-                    Error::NotFound { .. },
-                    Error::OutsideTree { .. }
-                ]),
-                "the line target precedes the escaped path: {errors:?}"
-            ),
-            other => panic!("expected both failures, got {other:?}"),
-        }
+        assert_eq!(blocks(&outcome).len(), 2);
+        assert_eq!(blocks(&outcome)[1].lines[0].text, "secret");
+        assert!(
+            matches!(&outcome.error, Some(Error::NotFound { target, .. }) if target == "a.md:900")
+        );
         let error = outcome.error.as_ref().expect("a failure");
         assert_eq!(error.slug(), "not_found", "the first failure sets the slug");
     }
@@ -1284,14 +1547,9 @@ mod tests {
         assert_eq!(block.span, None);
         assert!(block.lines.is_empty());
         assert!(outcome.response.omitted.is_empty());
-        let sha = block.sha.as_ref().expect("a read file has a sha");
-        assert_eq!(sha.as_str(), &blake3::hash(b"").to_hex().as_str()[..12]);
         assert_eq!(
             rendered(&outcome, Format::Text),
-            format!(
-                "── empty.md · sha:{}\n── showed 1 target · 0 lines\n",
-                sha.as_str()
-            )
+            "── empty.md\n── showed 1 target · 0 lines\n"
         );
     }
 
@@ -1597,7 +1855,6 @@ mod tests {
         let opts = RenderOptions {
             numbers: true,
             quiet: false,
-            cost_first: false,
         };
 
         let once = crate::output::render(
@@ -1713,15 +1970,11 @@ mod tests {
         let outcome = show(&args(&["win.txt"]), &global());
 
         assert!(only(&outcome).crlf);
-        assert!(
-            header(&outcome).starts_with("── win.txt  (1-3 of 3) \u{b7} crlf \u{b7} sha:"),
-            "{}",
-            header(&outcome)
-        );
+        assert_eq!(header(&outcome), "── win.txt  (1-3 of 3) \u{b7} crlf");
         let texts: Vec<&str> = only(&outcome)
             .lines
             .iter()
-            .map(|line| line.text.as_str())
+            .map(|line| &*line.text)
             .collect();
         assert_eq!(texts, ["one", "two", "three"]);
     }
@@ -1738,5 +1991,211 @@ mod tests {
             assert!(!block.crlf, "{}", block.target);
         }
         assert!(!header(&outcome).contains("crlf"), "{}", header(&outcome));
+    }
+
+    const LIB_RS: &str = "use std::path::Path;\n\npub struct Store {\n    root: String,\n}\n\nimpl \
+                          Store {\n    pub fn open(path: &Path) -> Store {\n        Store { root: \
+                          path.display().to_string() }\n    }\n}\n\nfn helper() {}\n";
+
+    fn outline_args(targets: &[&str]) -> ShowArgs {
+        ShowArgs {
+            outline: true,
+            ..args(targets)
+        }
+    }
+
+    fn outlined(outcome: &Outcome) -> &[OutlineBlock] {
+        match &outcome.response.body {
+            Body::Outline(blocks) => blocks,
+            other => panic!("an outline renders outline blocks, got {other:?}"),
+        }
+    }
+
+    fn entries(block: &OutlineBlock) -> Vec<(usize, usize, &str)> {
+        block
+            .entries
+            .iter()
+            .map(|entry| (entry.line, entry.end_line, entry.sig.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn an_outline_lists_each_queried_definition_s_first_line_and_range_in_source_order() {
+        let Some(dir) = repo() else { return };
+        write(dir.path(), "lib.rs", LIB_RS);
+
+        let outcome = show(&outline_args(&["lib.rs"]), &global());
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let [block] = outlined(&outcome) else {
+            panic!("one target, one block")
+        };
+        // The Rust query captures functions, structs, enums and traits; an `impl` is only a scope.
+        assert_eq!(entries(block), [
+            (3, 5, "pub struct Store {"),
+            (8, 10, "pub fn open(path: &Path) -> Store {"),
+            (13, 13, "fn helper() {}"),
+        ]);
+        assert!(!block.omitted);
+        assert!(outcome.response.omitted.is_empty());
+        assert_eq!(
+            outcome.response.footer.summary,
+            "showed 1 target · 3 definitions"
+        );
+        assert!(!rendered(&outcome, Format::Text).contains("sha:"));
+    }
+
+    #[test]
+    fn a_markdown_outline_lists_its_headings() {
+        let Some(dir) = repo() else { return };
+        write(
+            dir.path(),
+            "notes.md",
+            "# Title\n\ntext\n\n## Part\n\nmore\n",
+        );
+
+        let outcome = show(&outline_args(&["notes.md"]), &global());
+
+        assert_eq!(entries(&outlined(&outcome)[0]), [
+            (1, 7, "# Title"),
+            (5, 7, "## Part")
+        ]);
+    }
+
+    #[test]
+    fn a_signature_over_the_cap_is_cut_marked_and_named_and_one_at_the_cap_is_not() {
+        let Some(dir) = repo() else { return };
+        let at_cap = format!("fn f() {{}} //{}", "x".repeat(OUTLINE_SIG_CAP - 12));
+        let over = format!("fn g() {{}} //{}", "y".repeat(OUTLINE_SIG_CAP - 11));
+        assert_eq!(
+            (at_cap.chars().count(), over.chars().count()),
+            (OUTLINE_SIG_CAP, OUTLINE_SIG_CAP + 1)
+        );
+        write(dir.path(), "wide.rs", &format!("{at_cap}\n{over}\n"));
+
+        let outcome = show(&outline_args(&["wide.rs"]), &global());
+
+        let [block] = outlined(&outcome) else {
+            panic!("one target, one block")
+        };
+        let cut = format!("{}\u{2026}", &over[..OUTLINE_SIG_CAP]);
+        assert_eq!(entries(block), [
+            (1, 1, at_cap.as_str()),
+            (2, 2, cut.as_str())
+        ]);
+        assert!(
+            matches!(outcome.response.omitted.as_slice(), [
+                Omission::LongLinesCut { lines: 1 }
+            ]),
+            "{:?}",
+            outcome.response.omitted
+        );
+    }
+
+    #[test]
+    fn the_size_bound_stops_at_the_first_entry_that_overflows_it_even_past_a_smaller_one() {
+        let Some(dir) = repo() else { return };
+        // Rendered as `{line}\t{sig}\n`: 14 + 14 bytes, then 16 + 12.
+        write(dir.path(), "a.rs", "fn one() {}\nfn two() {}\n");
+        write(dir.path(), "b.rs", "fn three() {}\nfn f() {}\n");
+        let mut global = global();
+        global.max_bytes = 28 + 15;
+
+        let outcome = show(&outline_args(&["a.rs", "b.rs"]), &global);
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let [a, b] = outlined(&outcome) else {
+            panic!("two targets, two blocks")
+        };
+        assert_eq!(entries(a), [(1, 1, "fn one() {}"), (2, 2, "fn two() {}")]);
+        assert!(!a.omitted);
+        assert!(entries(b).is_empty(), "{:?}", entries(b));
+        assert!(b.omitted);
+        assert!(
+            matches!(outcome.response.omitted.as_slice(), [
+                Omission::OutlineTrimmed {
+                    limit: 43,
+                    definitions: 2
+                }
+            ]),
+            "{:?}",
+            outcome.response.omitted
+        );
+        assert!(rendered(&outcome, Format::Text).ends_with(
+            "── showed 2 targets · 2 definitions · output over --max-bytes 43: 2 definitions not \
+             shown\n"
+        ));
+    }
+
+    #[test]
+    fn a_size_bound_the_outline_fits_exactly_leaves_nothing_out() {
+        let Some(dir) = repo() else { return };
+        write(dir.path(), "a.rs", "fn one() {}\nfn two() {}\n");
+        write(dir.path(), "b.rs", "fn three() {}\nfn f() {}\n");
+        let mut global = global();
+        global.max_bytes = 28 + 16 + 12;
+
+        let outcome = show(&outline_args(&["a.rs", "b.rs"]), &global);
+
+        assert!(
+            outcome.response.omitted.is_empty(),
+            "{:?}",
+            outcome.response.omitted
+        );
+        assert_eq!(outcome.response.stats.bytes, 56);
+        assert!(outlined(&outcome).iter().all(|block| !block.omitted));
+    }
+
+    #[test]
+    fn a_narrowing_target_refuses_the_whole_outline_call_naming_its_form() {
+        let Some(dir) = repo() else { return };
+        write(dir.path(), "lib.rs", LIB_RS);
+
+        for (narrowed, form) in [
+            ("lib.rs:3", ":line"),
+            ("lib.rs:3-5", ":a-b"),
+            ("lib.rs#open", "#symbol"),
+            ("lib.rs@'fn'", "@'regex'"),
+        ] {
+            let outcome = show(&outline_args(&["lib.rs", narrowed]), &global());
+
+            let Some(Error::Usage { message }) = &outcome.error else {
+                panic!(
+                    "{narrowed}: expected a usage error, got {:?}",
+                    outcome.error
+                )
+            };
+            assert!(
+                message.contains(narrowed) && message.contains(form),
+                "{message}"
+            );
+            assert!(
+                !outcome.response.has_output(),
+                "{narrowed}: neither mode ran"
+            );
+        }
+    }
+
+    #[test]
+    fn an_outline_of_a_file_with_no_grammar_is_no_grammar_and_the_rest_still_outline() {
+        let Some(dir) = repo() else { return };
+        write(dir.path(), "page.vue", "<template></template>\n");
+        write(dir.path(), "lib.rs", LIB_RS);
+
+        let outcome = show(&outline_args(&["page.vue", "lib.rs"]), &global());
+
+        assert_eq!(outcome.error.as_ref().map(Error::slug), Some("no_grammar"));
+        let [block] = outlined(&outcome) else {
+            panic!("the resolved target still renders")
+        };
+        assert_eq!(block.target, "lib.rs");
+        assert!(
+            matches!(outcome.response.omitted.as_slice(), [Omission::Unresolved {
+                target,
+                error: "no_grammar"
+            }] if target == "page.vue"),
+            "{:?}",
+            outcome.response.omitted
+        );
     }
 }

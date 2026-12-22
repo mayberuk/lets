@@ -1,0 +1,8 @@
+COMMAND
+cd my\ dir && cat f.txt
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: cd 'my dir' && lets show f.txt --all --no-header --no-numbers
+===END===
+COMPARE read

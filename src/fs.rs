@@ -20,6 +20,19 @@ impl ReadFile {
 
 pub(crate) const BINARY_SNIFF_WINDOW: usize = 8192;
 
+/// A `u8` lane per byte, summed per 255-byte chunk so no lane overflows: LLVM vectorises it.
+pub fn count_byte(hay: &[u8], needle: u8) -> usize {
+    hay.chunks(255)
+        .map(|chunk| {
+            usize::from(
+                chunk
+                    .iter()
+                    .fold(0u8, |sum, byte| sum + u8::from(*byte == needle)),
+            )
+        })
+        .sum()
+}
+
 pub fn read(path: &Path, max_file_bytes: u64) -> Result<ReadFile, Error> {
     let metadata = std::fs::metadata(path).map_err(|source| io_error(path, source))?;
     // A FIFO, device or socket reports length 0 and then blocks under `std::fs::read`, so the type
@@ -111,16 +124,16 @@ fn canonical_or_nearest(path: &Path) -> Result<PathBuf, Error> {
 
 pub fn tree_root() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-    let mut dir = cwd.clone();
-    loop {
-        if dir.join(".git").exists() {
-            return dir;
-        }
-        if !dir.pop() {
-            return cwd;
-        }
-    }
+    tree_root_of(&std::fs::canonicalize(&cwd).unwrap_or(cwd))
+}
+
+/// The nearest ancestor of `dir`, itself included, holding a `.git` (a file in a worktree), or
+/// `dir` when none does.
+pub fn tree_root_of(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .unwrap_or(dir)
+        .to_path_buf()
 }
 
 fn io_error(path: &Path, source: std::io::Error) -> Error {
@@ -480,7 +493,10 @@ mod tests {
             other => panic!("expected Error::OutsideTree, got {other:?}"),
         }
         let rendered = err.to_string();
-        assert_eq!(rendered, "../outside.txt is outside the working tree");
+        assert_eq!(
+            rendered,
+            "../outside.txt is outside the working tree · pass --allow-outside to change it anyway"
+        );
         assert!(
             !rendered.contains(parent.to_str().expect("temp dirs are UTF-8")),
             "an absolute temp path in the message would differ per machine: {rendered:?}"

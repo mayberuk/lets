@@ -1,0 +1,8 @@
+COMMAND
+grep -rn 'Transition' pkg/
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find --hidden --no-ignore --exclude '.git/**' 'Transition' pkg/
+===END===
+COMPARE search

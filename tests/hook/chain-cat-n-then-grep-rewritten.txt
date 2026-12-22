@@ -1,0 +1,8 @@
+COMMAND
+cat -n a.go; grep -n -i x a.go
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show a.go --all --no-header; lets find -i 'x' a.go
+===END===
+COMPARE search

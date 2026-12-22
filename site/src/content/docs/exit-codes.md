@@ -18,7 +18,7 @@ non-zero, so stdout stays worth reading even on failure.
 |---|---|---|---|
 | 0 | — | done | all verbs |
 | 1 | `not_found` | a target, `--old`, or a pattern matched nothing; the nearest candidate is shown where one exists | `show`, `edit`, `transform`, `find` |
-| 1 | `over_cap` | `find` had more than 50 hits (or `--cap`'s value) and printed the top-files map instead | `find` |
+| 1 | `over_cap` | `find` had more than 50 hits (or `--cap`'s value) and printed the top-files map instead; `--cap-exit-0` prints the same map but exits 0, matching `grep`'s own exit-0-on-any-match | `find` |
 | 1 | `invalid_pattern` | the regex does not parse | `find` |
 | 1 | `exists` | `write` would overwrite an existing file; pass `--force` | `write` |
 | 1 | `empty_input` | `write` got empty stdin; pass `--empty` | `write` |
@@ -35,7 +35,7 @@ non-zero, so stdout stays worth reading even on failure.
 | 3 | `check_failed` | the guardrail failed after the edit; the file was reverted and is unchanged | `edit`, `transform` |
 | 4 | `over_budget` | content exceeded `--max-bytes` and no `--budget` was given | `show`, `find` |
 | 5 | `changed` | the file changed since the `--if sha:…` it was given | `edit`, `transform` |
-| 6 | `outside_tree` | a target or write is outside the working tree; pass `--allow-outside` | `show`, `find`, `edit`, `transform`, `write` |
+| 6 | `outside_tree` | a write target is outside the working tree; pass `--allow-outside` | `edit`, `transform`, `write` |
 | 7 | `unsupported_file` | binary, hardlinked, non-UTF-8 in the matched region, over `--max-file-bytes`, a directory given as a target, or (for `transform`) not a structured format, or a key that can't be changed in place | `show`, `edit`, `transform` |
 | 7 | `locked` | another `lets` process holds the file's lock past the 2-second retry | `edit`, `transform`, `write` |
 | 7 | `read_only` | the file lacks the owner-write bit; `chmod u+w` is the fix named in the message | `edit`, `transform`, `write` |

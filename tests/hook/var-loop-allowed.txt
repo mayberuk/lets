@@ -1,0 +1,4 @@
+COMMAND
+W=src; for W in pkg; do :; done; cat $W/a.ts
+===END===
+VERDICT allow

@@ -1,0 +1,8 @@
+COMMAND
+grep 'a?b' src/grep.txt
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find 'a[?]b' src/grep.txt --no-numbers
+===END===
+COMPARE search

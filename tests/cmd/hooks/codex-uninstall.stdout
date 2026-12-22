@@ -1,3 +1,5 @@
 removed the PreToolUse hook
+removed the SessionStart hook
+removed the SubagentStart hook
 nothing to remove
 hooks.json byte-identical after install then uninstall

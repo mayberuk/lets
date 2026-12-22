@@ -1,0 +1,4 @@
+COMMAND
+cd /tmp && cat x
+===END===
+VERDICT allow

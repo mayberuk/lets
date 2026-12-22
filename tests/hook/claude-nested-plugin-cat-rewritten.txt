@@ -1,0 +1,8 @@
+COMMAND
+cat plugins/x/.claude/work/a.md
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets show plugins/x/.claude/work/a.md --all --no-header --no-numbers
+===END===
+COMPARE read

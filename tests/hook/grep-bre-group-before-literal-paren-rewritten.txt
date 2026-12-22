@@ -1,0 +1,8 @@
+COMMAND
+grep -n 'app\.\(get\|post\)(' src/grep.txt
+===END===
+VERDICT rewrite
+REPLACEMENT
+run: lets find 'app\.(get|post)[(]' src/grep.txt
+===END===
+COMPARE search

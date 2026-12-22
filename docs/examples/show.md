@@ -2,7 +2,7 @@
 
 ```console
 $ lets show small.md --allow-outside
-── small.md  (1-15 of 15) · sha:bc4ff3a9b973
+── small.md  (1-15 of 15)
 ...
 ── showed 1 target · 15 lines
 
@@ -21,13 +21,13 @@ A file whose endings are mostly CRLF says so in its header, since the rendered l
 
 ```console
 $ lets show win.txt
-── win.txt  (1-2 of 2) · crlf · sha:[..]
+── win.txt  (1-2 of 2) · crlf
 1 	one
 2 	two
 ── showed 1 target · 2 lines
 
 $ lets show unix.txt
-── unix.txt  (1-2 of 2) · sha:[..]
+── unix.txt  (1-2 of 2)
 1 	one
 2 	two
 ── showed 1 target · 2 lines
@@ -36,14 +36,14 @@ $ lets show unix.txt
 
 ```console
 $ lets show empty.md
-── empty.md · sha:af1349b9f5f9
+── empty.md
 ── showed 1 target · 0 lines
 
 ```
 
 ```console
 $ lets show 'C#.md:2'
-── C#.md:2  (2-2 of 2) · sha:[..]
+── C#.md:2  (2-2 of 2)
 2 	b
 ── showed 1 target · 1 line
 
@@ -51,7 +51,7 @@ $ lets show 'C#.md:2'
 
 ```console
 $ lets show 'C#.md@'\''b'\'''
-── C#.md@'b'  (2-2 of 2) · sha:[..]
+── C#.md@'b'  (2-2 of 2)
 2 	b
 ── showed 1 target · 1 line
 
@@ -59,7 +59,7 @@ $ lets show 'C#.md@'\''b'\'''
 
 ```console
 $ lets show a:1
-── a:1  (1-2 of 2) · sha:[..]
+── a:1  (1-2 of 2)
 1 	first
 2 	second
 ── showed 1 target · 2 lines
@@ -68,7 +68,7 @@ $ lets show a:1
 
 ```console
 $ lets show 'C#.md'
-── C#.md  (1-3 of 3) · sha:[..]
+── C#.md  (1-3 of 3)
 1 	one
 2 	two
 3 	three
@@ -77,8 +77,212 @@ $ lets show 'C#.md'
 ```
 
 ```console
+$ lets show big.ts --head 5
+── big.ts  (1-100 of 212 · window 100 · :101-212 not shown)
+  1 	// big.ts — padded fixture for lets show's window-truncation and #usage cases.
+  2 	// Total file length and the usage() span are pinned to spec.md's own worked
+  3 	// example (38-61 of 212) so a golden's numbers come from the spec, not a run.
+  4 	// filler 4
+── showed 1 target · 100 lines · big.ts:101-212 not shown · output lines 6-102 not shown (--head 5)
+
+```
+
+```console
+$ lets show small.md --head 5 --json
+? 64
+{"error":{"slug":"usage","message":"--head is text-only and cannot be combined with --json or --jsonl"},"omitted":[],"stats":{"lines":0,"bytes":0,"tokens_est":null}}
+--head is text-only and cannot be combined with --json or --jsonl
+ERROR_CODE=usage
+
+```
+
+```console
+$ lets show nope1.ts small.md:3 --head 2
+? 1
+── small.md:3  (3-3 of 15)
+3 	One grammar every verb speaks.
+── showed 1 target · 1 line · nope1.ts failed (not_found) · output lines 3-3 not shown (--head 2)
+nope1.ts: No such file or directory (os error 2)
+ERROR_CODE=not_found
+
+```
+
+```console
+$ lets show small.md --head -1
+? 64
+...
+ERROR_CODE=usage
+
+```
+
+```console
+$ lets show big.ts --head 102
+── big.ts  (1-100 of 212 · window 100 · :101-212 not shown)
+  1 	// big.ts — padded fixture for lets show's window-truncation and #usage cases.
+  2 	// Total file length and the usage() span are pinned to spec.md's own worked
+  3 	// example (38-61 of 212) so a golden's numbers come from the spec, not a run.
+  4 	// filler 4
+  5 	// filler 5
+  6 	// filler 6
+  7 	// filler 7
+  8 	// filler 8
+  9 	// filler 9
+ 10 	// filler 10
+ 11 	// filler 11
+ 12 	// filler 12
+ 13 	// filler 13
+ 14 	// filler 14
+ 15 	// filler 15
+ 16 	// filler 16
+ 17 	// filler 17
+ 18 	// filler 18
+ 19 	// filler 19
+ 20 	// filler 20
+ 21 	// filler 21
+ 22 	// filler 22
+ 23 	// filler 23
+ 24 	// filler 24
+ 25 	// filler 25
+ 26 	// filler 26
+ 27 	// filler 27
+ 28 	// filler 28
+ 29 	// filler 29
+ 30 	// filler 30
+ 31 	// filler 31
+ 32 	// filler 32
+ 33 	// filler 33
+ 34 	// filler 34
+ 35 	// filler 35
+ 36 	// filler 36
+ 37 	// filler 37
+ 38 	export function usage(id: string) {
+ 39 	  const store = new Map<string, number>();
+ 40 	  const cap = 10;
+ 41 	  const seen = store.get(id) ?? 0;
+ 42 	  if (seen >= cap) {
+ 43 	    throw new Error(`usage cap exceeded for ${id}`);
+ 44 	  }
+ 45 	  const total = seen + 1;
+ 46 	  store.set(id, total);
+ 47 	  const a = 1;
+ 48 	  const b = 2;
+ 49 	  const c = 3;
+ 50 	  const d = 4;
+ 51 	  const e = 5;
+ 52 	  const f = 6;
+ 53 	  const g = 7;
+ 54 	  const h = 8;
+ 55 	  const i = 9;
+ 56 	  const j = 10;
+ 57 	  const k = 11;
+ 58 	  const l = 12;
+ 59 	  const m = 13;
+ 60 	  return total;
+ 61 	}
+ 62 	// filler 62
+ 63 	// filler 63
+ 64 	// filler 64
+ 65 	// filler 65
+ 66 	// filler 66
+ 67 	// filler 67
+ 68 	// filler 68
+ 69 	// filler 69
+ 70 	// filler 70
+ 71 	// filler 71
+ 72 	// filler 72
+ 73 	// filler 73
+ 74 	// filler 74
+ 75 	// filler 75
+ 76 	// filler 76
+ 77 	// filler 77
+ 78 	// filler 78
+ 79 	// filler 79
+ 80 	// filler 80
+ 81 	// filler 81
+ 82 	// filler 82
+ 83 	// filler 83
+ 84 	// filler 84
+ 85 	// filler 85
+ 86 	// filler 86
+ 87 	// filler 87
+ 88 	// filler 88
+ 89 	// filler 89
+ 90 	// filler 90
+ 91 	// filler 91
+ 92 	// filler 92
+ 93 	// filler 93
+ 94 	// filler 94
+ 95 	// filler 95
+ 96 	// filler 96
+ 97 	// filler 97
+ 98 	// filler 98
+ 99 	// filler 99
+100 	// filler 100
+── showed 1 target · 100 lines · big.ts:101-212 not shown
+
+```
+
+```console
+$ lets show small.md --head nope
+? 64
+...
+ERROR_CODE=usage
+
+```
+
+```console
+$ lets show store.go --outline --head 4
+── store.go
+44-46	func Open(path string) (*Store, error) {
+213-215	func (s *Store) Open(ctx context.Context) error {
+── showed 1 target · 2 definitions
+
+```
+
+```console
+$ lets show store.go --outline --head 1
+── store.go
+── showed 1 target · 2 definitions · output lines 2-4 not shown (--head 1)
+
+```
+
+```console
+$ lets show big.ts:10-12 big.ts:20-22 --head 9
+── big.ts:10-12  (10-12 of 212)
+10 	// filler 10
+11 	// filler 11
+12 	// filler 12
+── big.ts:20-22  (20-22 of 212)
+20 	// filler 20
+21 	// filler 21
+22 	// filler 22
+── showed 2 targets · 6 lines
+
+```
+
+```console
+$ lets show big.ts:10-12 big.ts:20-22 --head 6
+── big.ts:10-12  (10-12 of 212)
+10 	// filler 10
+11 	// filler 11
+12 	// filler 12
+── big.ts:20-22  (20-22 of 212)
+20 	// filler 20
+── showed 2 targets · 6 lines · output lines 7-9 not shown (--head 6)
+
+```
+
+```console
+$ lets show small.md --head 0
+? 64
+...
+ERROR_CODE=usage
+
+```
+
+```console
 $ lets show latin1.txt
-── latin1.txt  (1-7 of 7) · non-UTF-8 lines 3, 7 · sha:[..]
+── latin1.txt  (1-7 of 7) · non-UTF-8 lines 3, 7
 1 	one
 2 	two
 3 	thr�e
@@ -92,7 +296,7 @@ $ lets show latin1.txt
 
 ```console
 $ lets show a:1
-── a:1  (1-1 of 3) · sha:[..]
+── a:1  (1-1 of 3)
 1 	alpha
 ── showed 1 target · 1 line
 
@@ -100,7 +304,7 @@ $ lets show a:1
 
 ```console
 $ lets show big.ts:10-12
-── big.ts:10-12  (10-12 of 212) · sha:e37232c09d01
+── big.ts:10-12  (10-12 of 212)
 10 	// filler 10
 11 	// filler 11
 12 	// filler 12
@@ -113,12 +317,12 @@ over `--max-bytes` into a refusal. The second call is the control: 900 bytes is 
 
 ```console
 $ lets show long.js --max-bytes 2000
-── long.js  (1-1 of 1) · sha:[..]
+── long.js  (1-1 of 1)
 1 	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…
 ── showed 1 target · 1 line · 1 long line cut
 
 $ lets show short.js --max-bytes 2000
-── short.js  (1-1 of 1) · sha:[..]
+── short.js  (1-1 of 1)
 1 	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ── showed 1 target · 1 line
 
@@ -140,7 +344,7 @@ nope.go:3: No such file or directory (os error 2)
 ERROR_CODE=not_found
 
 $ lets show a.go:3-5
-── a.go:3-5  (3-5 of 6) · sha:[..]
+── a.go:3-5  (3-5 of 6)
 3 	three
 4 	four
 5 	five
@@ -175,32 +379,209 @@ a.ts@cap: no such file · did you mean "a.ts@'cap'"
 ERROR_CODE=not_found
 
 $ lets show "a.ts@'cap'"
-── a.ts@'cap'  (1-1 of 1) · sha:[..]
+── a.ts@'cap'  (1-1 of 1)
 1 	export const cap = 10;
 ── showed 1 target · 1 line
 
 ```
 
+`--no-header --no-numbers` on a complete range prints the file's own lines 2 through 4, byte for
+byte what `sed -n '2,4p'` prints: no header, no footer, the tab and the spaces kept. The second
+call is the control: without `--no-header` the same range has its header and its summary. A read
+the window cut still names the cut with `--no-header`; one the window left whole has no footer.
+
 ```console
-$ lets show ../../../..
-? 6
-../../../.. is outside the working tree
-ERROR_CODE=outside_tree
+$ lets show poem.txt:2-4 --no-header --no-numbers
+	beta
+  gamma
+delta
+
+$ lets show poem.txt:2-4 --no-numbers
+── poem.txt:2-4  (2-4 of 5)
+	beta
+  gamma
+delta
+── showed 1 target · 3 lines
+
+$ lets show poem.txt --no-header --window 2
+1 	alpha
+2 		beta
+── poem.txt:3-5 not shown
+
+$ lets show poem.txt --no-header
+1 	alpha
+2 		beta
+3 	  gamma
+4 	delta
+5 	epsilon
+
+```
+
+CRLF stripping and lossy decoding are only ever named in the header; `--no-header` still owes the
+reader that fact, so it moves to the footer instead of vanishing:
+
+```console
+$ lets show crlf.txt --no-header --no-numbers
+one
+two
+── crlf.txt: crlf
+
+$ lets show lossy.txt --no-header
+1 	a�b
+2 	c
+── lossy.txt: non-UTF-8 line 1
+
+```
+
+A file whose last line has no trailing newline: `--no-header --no-numbers` matches `sed -n
+'1,3p'` byte for byte, with none of its own; numbers alone (the control) still add one, since that
+mode is not the byte-faithful one.
+
+```console
+$ lets show noeof.txt --no-header --no-numbers
+a
+b
+c
+$ lets show noeof.txt --no-header
+1 	a
+2 	b
+3 	c
+
+```
+
+A file with no bundled grammar has no definitions to list, so `--outline` exits 1 with
+`no_grammar`, while reading the same file whole still works. `--outline` reads whole files, so a
+`:line`, `:a-b`, `#symbol` or `@'regex'` target refuses the whole call as a usage error naming the
+form, and prints nothing from either mode, even beside a target it could have outlined.
+
+```console
+$ lets show page.vue --outline
+? 1
+page.vue is unsupported: no grammar for .vue · drop --outline
+ERROR_CODE=no_grammar
+
+$ lets show page.vue
+── page.vue  (1-3 of 3)
+1 	<template>
+2 	  <p>page</p>
+3 	</template>
+── showed 1 target · 3 lines
+
+$ lets show lib.rs lib.rs:3 --outline
+? 64
+--outline reads whole files, and lib.rs:3 is a :line target · drop the :line or --outline
+ERROR_CODE=usage
+
+$ lets show lib.rs:3-5 --outline
+? 64
+--outline reads whole files, and lib.rs:3-5 is a :a-b target · drop the :a-b or --outline
+ERROR_CODE=usage
+
+$ lets show lib.rs#open --outline
+? 64
+--outline reads whole files, and lib.rs#open is a #symbol target · drop the #symbol or --outline
+ERROR_CODE=usage
+
+$ lets show "lib.rs@'fn'" --outline
+? 64
+--outline reads whole files, and lib.rs@'fn' is a @'regex' target · drop the @'regex' or --outline
+ERROR_CODE=usage
+
+```
+
+The outline stops before the first entry that would take its rendered bytes over `--max-bytes`,
+and the footer names how many were left out and why. The three `lib.rs` entries render to 23, 41
+and 61 bytes, so a 60-byte bound keeps the first and names the other two. The second call is the
+control: a bound of exactly 125 bytes fits all three and names nothing.
+
+```console
+$ lets show lib.rs --outline --max-bytes 60
+── lib.rs
+3-5	pub struct Store {
+── showed 1 target · 1 definition · output over --max-bytes 60: 2 definitions not shown
+
+$ lets show lib.rs --outline --max-bytes 125
+── lib.rs
+3-5	pub struct Store {
+8-12	pub fn open(path: &Path) -> Store {
+15-17	pub fn wrapped(first: usize, second: usize) -> usize {
+── showed 1 target · 3 definitions
+
+```
+
+`--outline` prints one line per definition the file's grammar query captures: its line range, a
+tab, and its first source line with the indentation trimmed. An `impl` block is a scope, not a
+definition, so only the method inside it is listed. A signature that wraps is still one line: the
+Go `Open` below lists as `func Open(`. `--no-header` drops the header and, with nothing left out,
+the footer.
+
+```console
+$ lets show lib.rs --outline
+── lib.rs
+3-5	pub struct Store {
+8-12	pub fn open(path: &Path) -> Store {
+15-17	pub fn wrapped(first: usize, second: usize) -> usize {
+── showed 1 target · 3 definitions
+
+$ lets show store.go --outline
+── store.go
+3-5	type Store struct {
+7-11	func Open(
+13-15	func (s *Store) Root() string {
+── showed 1 target · 3 definitions
+
+$ lets show store.go --outline --no-header
+3-5	type Store struct {
+7-11	func Open(
+13-15	func (s *Store) Root() string {
+
+```
+
+Entries carry no file column, so `--no-header` on several targets at once would run one file's
+definitions into the next with nothing to tell them apart; refused rather than guessed at. The
+control is the same two targets with the header on, which prints both files' entries under their
+own headers:
+
+```console
+$ lets show lib.rs store.go --outline --no-header
+? 64
+--outline --no-header prints no file name, and several targets need one · pass one target at a time
+ERROR_CODE=usage
+
+$ lets show lib.rs store.go --outline
+── lib.rs
+3-5	pub struct Store {
+8-12	pub fn open(path: &Path) -> Store {
+15-17	pub fn wrapped(first: usize, second: usize) -> usize {
+── store.go
+3-5	type Store struct {
+7-11	func Open(
+13-15	func (s *Store) Root() string {
+── showed 2 targets · 6 definitions
+
+```
+
+```console
+$ sh -c 'mkdir -p repo/.git && printf '\''outside content\n'\'' > outside.txt && cd repo && exec "$CARGO_BIN_EXE_lets" show ../outside.txt'
+? 0
+── ../outside.txt  (1-1 of 1)
+1 	outside content
+── showed 1 target · 1 line
 
 ```
 
 ```console
 $ lets show big.ts --max-bytes 100 --budget 1000
-── big.ts  (1-200 of 212 · window 200 · :201-212 not shown) · sha:e37232c09d01
+── big.ts  (1-100 of 212 · window 100 · :101-212 not shown)
 ...
-── showed 1 target · 200 lines · :201-212 not shown
+── showed 1 target · 100 lines · big.ts:101-212 not shown
 
 ```
 
 ```console
 $ lets show big.ts --max-bytes 100
 ? 4
-content is [..] bytes, over the 100-byte budget
+content is [..] bytes, over --max-bytes 100; pass a line range or fewer targets
 ERROR_CODE=over_budget
 
 ```
@@ -208,7 +589,7 @@ ERROR_CODE=over_budget
 ```console
 $ lets show nope1.ts small.md:3 nope2.ts
 ? 1
-── small.md:3  (3-3 of 15) · sha:[..]
+── small.md:3  (3-3 of 15)
 3 	One grammar every verb speaks.
 ── showed 1 target · 1 line · nope1.ts failed (not_found) · nope2.ts failed (not_found)
 nope1.ts: No such file or directory (os error 2)
@@ -218,8 +599,155 @@ ERROR_CODE=not_found
 ```
 
 ```console
+$ lets show medium.txt
+── medium.txt  (1-140 of 140)
+  1 	line 1
+  2 	line 2
+  3 	line 3
+  4 	line 4
+  5 	line 5
+  6 	line 6
+  7 	line 7
+  8 	line 8
+  9 	line 9
+ 10 	line 10
+ 11 	line 11
+ 12 	line 12
+ 13 	line 13
+ 14 	line 14
+ 15 	line 15
+ 16 	line 16
+ 17 	line 17
+ 18 	line 18
+ 19 	line 19
+ 20 	line 20
+ 21 	line 21
+ 22 	line 22
+ 23 	line 23
+ 24 	line 24
+ 25 	line 25
+ 26 	line 26
+ 27 	line 27
+ 28 	line 28
+ 29 	line 29
+ 30 	line 30
+ 31 	line 31
+ 32 	line 32
+ 33 	line 33
+ 34 	line 34
+ 35 	line 35
+ 36 	line 36
+ 37 	line 37
+ 38 	line 38
+ 39 	line 39
+ 40 	line 40
+ 41 	line 41
+ 42 	line 42
+ 43 	line 43
+ 44 	line 44
+ 45 	line 45
+ 46 	line 46
+ 47 	line 47
+ 48 	line 48
+ 49 	line 49
+ 50 	line 50
+ 51 	line 51
+ 52 	line 52
+ 53 	line 53
+ 54 	line 54
+ 55 	line 55
+ 56 	line 56
+ 57 	line 57
+ 58 	line 58
+ 59 	line 59
+ 60 	line 60
+ 61 	line 61
+ 62 	line 62
+ 63 	line 63
+ 64 	line 64
+ 65 	line 65
+ 66 	line 66
+ 67 	line 67
+ 68 	line 68
+ 69 	line 69
+ 70 	line 70
+ 71 	line 71
+ 72 	line 72
+ 73 	line 73
+ 74 	line 74
+ 75 	line 75
+ 76 	line 76
+ 77 	line 77
+ 78 	line 78
+ 79 	line 79
+ 80 	line 80
+ 81 	line 81
+ 82 	line 82
+ 83 	line 83
+ 84 	line 84
+ 85 	line 85
+ 86 	line 86
+ 87 	line 87
+ 88 	line 88
+ 89 	line 89
+ 90 	line 90
+ 91 	line 91
+ 92 	line 92
+ 93 	line 93
+ 94 	line 94
+ 95 	line 95
+ 96 	line 96
+ 97 	line 97
+ 98 	line 98
+ 99 	line 99
+100 	line 100
+101 	line 101
+102 	line 102
+103 	line 103
+104 	line 104
+105 	line 105
+106 	line 106
+107 	line 107
+108 	line 108
+109 	line 109
+110 	line 110
+111 	line 111
+112 	line 112
+113 	line 113
+114 	line 114
+115 	line 115
+116 	line 116
+117 	line 117
+118 	line 118
+119 	line 119
+120 	line 120
+121 	line 121
+122 	line 122
+123 	line 123
+124 	line 124
+125 	line 125
+126 	line 126
+127 	line 127
+128 	line 128
+129 	line 129
+130 	line 130
+131 	line 131
+132 	line 132
+133 	line 133
+134 	line 134
+135 	line 135
+136 	line 136
+137 	line 137
+138 	line 138
+139 	line 139
+140 	line 140
+── showed 1 target · 140 lines
+
+```
+
+```console
 $ lets show 'store.go#Store.Open'
-── store.go#Store.Open  (213-215 of 215 · via tree-sitter) · sha:7aacc2f489c8
+── store.go#Store.Open  (213-215 of 215 · via tree-sitter)
 ...
 ── showed 1 target · 3 lines
 
@@ -245,7 +773,7 @@ ERROR_CODE=not_found
 
 ```console
 $ lets show 'greet.kt#greet'
-── greet.kt#greet  (3-5 of 7 · via heuristic (plaintext)) · sha:[..]
+── greet.kt#greet  (3-5 of 7 · via heuristic (plaintext))
 3 	fun greet(name: String): String {
 4 	    return "hi $name"
 5 	}
@@ -255,15 +783,33 @@ $ lets show 'greet.kt#greet'
 
 ```console
 $ lets show 'big.ts#usage'
-── big.ts#usage  (38-61 of 212 · via tree-sitter) · sha:e37232c09d01
+── big.ts#usage  (38-61 of 212 · via tree-sitter)
 ...
 ── showed 1 target · 24 lines
 
 ```
 
 ```console
+$ lets show 't.toml#package'
+── t.toml#package  (1-2 of 4 · via tree-sitter)
+1 	[package]
+2 	name = "x"
+── showed 1 target · 2 lines
+
+```
+
+```console
+$ sh -c 'mkdir -p repo/.git && ln -s ../outside.txt repo/link.txt && cd repo && exec "$CARGO_BIN_EXE_lets" show link.txt'
+? 0
+── link.txt  (1-1 of 1)
+1 	outside content
+── showed 1 target · 1 line
+
+```
+
+```console
 $ lets show small.md
-── small.md  (1-15 of 15) · sha:bc4ff3a9b973
+── small.md  (1-15 of 15)
 ...
 ── showed 1 target · 15 lines
 
@@ -271,8 +817,8 @@ $ lets show small.md
 
 ```console
 $ lets show big.ts
-── big.ts  (1-200 of 212 · window 200 · :201-212 not shown) · sha:e37232c09d01
+── big.ts  (1-100 of 212 · window 100 · :101-212 not shown)
 ...
-── showed 1 target · 200 lines · :201-212 not shown
+── showed 1 target · 100 lines · big.ts:101-212 not shown
 
 ```
