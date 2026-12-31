@@ -2476,7 +2476,7 @@ fn find_flags(arguments: &[&str], head: &str) -> Option<Search> {
                 // `rg -r` is `--replace` and `rg -E` is `--encoding`.
                 'E' | 'G' if head == "grep" => choose(&mut dialect, character)?,
                 'r' | 'R' if head == "grep" => recursive = true,
-                'A' | 'B' | 'C' => {
+                'A'..='C' => {
                     let attached: String = characters.by_ref().collect();
                     contexts.push((
                         character,

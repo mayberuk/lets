@@ -19,6 +19,37 @@ pub mod window;
 
 pub use error::Error;
 
+/// A non-zero exit still prints content (e.g. `show` exits 1 with the targets that resolved).
+/// Lives in the crate root because neither `output` nor `error` may import the other.
+#[derive(Debug)]
+pub struct Outcome {
+    pub response: output::Response,
+    pub error: Option<Error>,
+}
+
+impl Outcome {
+    pub fn ok(response: output::Response) -> Outcome {
+        Outcome {
+            response,
+            error: None,
+        }
+    }
+
+    pub fn partial(response: output::Response, error: Error) -> Outcome {
+        Outcome {
+            response,
+            error: Some(error),
+        }
+    }
+
+    pub fn failed(verb: &'static str, error: Error) -> Outcome {
+        Outcome {
+            response: output::Response::empty(verb),
+            error: Some(error),
+        }
+    }
+}
+
 /// The working directory is per process and `fs::guard_scope` reads the tree root from it, so a
 /// test needing its own cwd re-runs alone in a child rather than changing it under other tests.
 #[cfg(test)]
@@ -82,36 +113,5 @@ pub(crate) mod own_process {
             std::fs::create_dir(root.join(".git")).expect("fake .git dir");
             root.to_path_buf()
         })
-    }
-}
-
-/// A non-zero exit still prints content (e.g. `show` exits 1 with the targets that resolved).
-/// Lives in the crate root because neither `output` nor `error` may import the other.
-#[derive(Debug)]
-pub struct Outcome {
-    pub response: output::Response,
-    pub error: Option<Error>,
-}
-
-impl Outcome {
-    pub fn ok(response: output::Response) -> Outcome {
-        Outcome {
-            response,
-            error: None,
-        }
-    }
-
-    pub fn partial(response: output::Response, error: Error) -> Outcome {
-        Outcome {
-            response,
-            error: Some(error),
-        }
-    }
-
-    pub fn failed(verb: &'static str, error: Error) -> Outcome {
-        Outcome {
-            response: output::Response::empty(verb),
-            error: Some(error),
-        }
     }
 }

@@ -16,8 +16,31 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      scope: ${{ steps.plan.outputs.scope }}
+    steps:
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+
+      - id: plan
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          scope=$(bash .github/scripts/plan.sh "$GITHUB_EVENT_NAME" "$PR_BASE" "$PR_HEAD")
+          printf 'scope=%s\n' "$scope" >> "$GITHUB_OUTPUT"
+
+  lint:
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs-only'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -29,9 +52,8 @@ jobs:
 
       - name: Install toolchains
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup toolchain install
           rustup toolchain install "$(just --evaluate nightly)" --profile minimal --component rustfmt
-          rustup default stable
 
       # v2.9.2
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
@@ -39,11 +61,14 @@ jobs:
       - run: just lint
 
   test:
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs-only'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -66,14 +91,19 @@ jobs:
             sudo apt-get install -y ripgrep
           fi
 
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
       # v2.9.2
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
 
       - run: just test
 
   msrv:
-    if: github.event_name != 'schedule'
+    needs: plan
+    if: needs.plan.outputs.scope == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -89,12 +119,16 @@ jobs:
 
       # v2.9.2
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
 
       - run: cargo "+${{ steps.msrv.outputs.version }}" check --locked --all-targets
 
   bench:
-    if: github.event_name != 'schedule'
+    needs: plan
+    if: needs.plan.outputs.scope == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       CI: "true"
     steps:
@@ -106,8 +140,9 @@ jobs:
         with:
           tool: just@1.58.0
 
-      - name: Install musl target and musl-gcc
+      - name: Install pinned Rust toolchain, musl target and musl-gcc
         run: |
+          rustup toolchain install
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -118,8 +153,10 @@ jobs:
       - run: just bench-gate
 
   release-check:
-    if: github.event_name != 'schedule'
+    needs: plan
+    if: needs.plan.outputs.scope == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       CI: "true"
     steps:
@@ -131,8 +168,9 @@ jobs:
         with:
           tool: just@1.58.0
 
-      - name: Install musl target and musl-gcc
+      - name: Install pinned Rust toolchain, musl target and musl-gcc
         run: |
+          rustup toolchain install
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -149,8 +187,10 @@ jobs:
       - run: just release-check
 
   docs:
-    if: github.event_name != 'schedule'
+    needs: plan
+    if: needs.plan.outputs.scope == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -160,14 +200,19 @@ jobs:
         with:
           tool: just@1.58.0,cargo-nextest@0.9.145
 
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
       # v2.9.2
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
 
       - run: just docs-check
 
   shellcheck:
-    if: github.event_name != 'schedule'
+    needs: plan
+    if: needs.plan.outputs.scope != 'scheduled'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -178,3 +223,30 @@ jobs:
           tool: just@1.58.0
 
       - run: just shellcheck
+      - run: shellcheck .github/scripts/plan.sh tests/ci-plan.sh
+      - run: bash tests/ci-plan.sh
+
+  ci-ok:
+    if: always()
+    needs: [plan, lint, test, msrv, bench, release-check, docs, shellcheck]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check job results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            .plan.outputs.scope as $scope
+            | (if $scope == "all" then []
+               elif $scope == "scheduled" then ["msrv", "bench", "release-check", "docs", "shellcheck"]
+               elif $scope == "docs-only" then ["lint", "test", "msrv", "bench", "release-check", "docs"]
+               else error("invalid plan scope: \($scope)")
+               end) as $skipped
+            | all(to_entries[];
+                .key as $job
+                | (if $skipped | index($job) then "skipped" else "success" end) as $expected
+                | if .value.result == $expected then true
+                  else error("\($job): expected \($expected), got \(.value.result)")
+                  end)
+          ' <<< "$NEEDS"
