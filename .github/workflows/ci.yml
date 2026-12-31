@@ -9,7 +9,7 @@ on:
     - cron: "0 6 * * 1"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -226,9 +226,30 @@ jobs:
       - run: shellcheck .github/scripts/plan.sh tests/ci-plan.sh
       - run: bash tests/ci-plan.sh
 
+  # site.yml is path-filtered, so its check cannot be required; this one gates pull requests.
+  site:
+    needs: plan
+    if: needs.plan.outputs.scope != 'scheduled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.2
+
+      - run: bun install --cwd site --frozen-lockfile
+      - run: bun run --cwd site build
+      - run: bun run --cwd site check
+
   ci-ok:
     if: always()
-    needs: [plan, lint, test, msrv, bench, release-check, docs, shellcheck]
+    needs: [plan, lint, test, msrv, bench, release-check, docs, shellcheck, site]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -239,7 +260,7 @@ jobs:
           jq -e '
             .plan.outputs.scope as $scope
             | (if $scope == "all" then []
-               elif $scope == "scheduled" then ["msrv", "bench", "release-check", "docs", "shellcheck"]
+               elif $scope == "scheduled" then ["msrv", "bench", "release-check", "docs", "shellcheck", "site"]
                elif $scope == "docs-only" then ["lint", "test", "msrv", "bench", "release-check", "docs"]
                else error("invalid plan scope: \($scope)")
                end) as $skipped
@@ -250,3 +271,27 @@ jobs:
                   else error("\($job): expected \($expected), got \(.value.result)")
                   end)
           ' <<< "$NEEDS"
+
+  weekly-alarm:
+    if: failure() && github.event_name == 'schedule'
+    needs: ci-ok
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='Weekly scheduled CI run failed'
+          number=$(gh issue list --state open --limit 200 --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --assignee "$OWNER" --body "The scheduled run failed: $RUN_URL"
+          fi

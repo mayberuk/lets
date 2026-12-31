@@ -15,7 +15,7 @@ arch, no index, no daemon, no config file.
 | `just check` | `lint` then `test`; the pre-commit and CI gate |
 | `just docs` | regenerate `docs/examples/` from passing trycmd cases |
 | `just site` | `bun install --frozen-lockfile` and build the website in `site/` to `site/dist/` |
-| `just site-check` | `site`, then check the built site; its own workflow, `site.yml`, not part of `check` |
+| `just site-check` | `site`, then check the built site; not part of `check`; CI runs it in `ci.yml` and `site.yml` |
 | `just bench-gate` | wall-clock and allocation gates against `bench/gates.rs` |
 | `just bench-baseline` | regenerate `bench/baselines/`; the diff is reviewed |
 | `just smoke-agent` | real `claude -p`, two arms, on demand; never CI |
