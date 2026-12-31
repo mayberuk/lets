@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+exit 1
 set -euo pipefail
 
 planner="$(dirname "$0")/../.github/scripts/plan.sh"
