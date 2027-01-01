@@ -275,11 +275,11 @@ jobs:
                   end)
           ' <<< "$NEEDS"
 
-      # Names the files this run tested, so a merge can be checked against them. Forks and
-      # dependabot get a read-only token.
+      # Names the files this run tested, so a merge can be checked against them. Forks get a
+      # read-only token.
       - name: Record the tested tree
         if: >-
-          github.event_name == 'pull_request' && github.actor != 'dependabot[bot]' &&
+          github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
