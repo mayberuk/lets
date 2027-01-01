@@ -252,6 +252,9 @@ jobs:
     needs: [plan, lint, test, msrv, bench, release-check, docs, shellcheck, site]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
     steps:
       - name: Check job results
         env:
@@ -271,6 +274,20 @@ jobs:
                   else error("\($job): expected \($expected), got \(.value.result)")
                   end)
           ' <<< "$NEEDS"
+
+      # Names the files this run tested, so a merge can be checked against them. Forks get a
+      # read-only token.
+      - name: Record the tested tree
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" --silent \
+            -f state=success -f context=ci/tested-tree -f "description=$tree"
 
   weekly-alarm:
     if: failure() && github.event_name == 'schedule'
